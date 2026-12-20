@@ -1,0 +1,89 @@
+# ==========================================
+# RA3-Deferred-Render .gitignore
+# Policy: Strict whitelist — track ONLY the minimal source files, scripts,
+#         and build tools required to reproduce the runnable instance.
+#         All local docs, knowledge base, plans, diagrams, archives,
+#         compiled outputs, textures, captures, and personal configs are excluded.
+# ==========================================
+
+# 1. Default Deny at repository root
+/*
+
+# 2. Global safety net (placed before whitelist overrides)
+*.exe
+*.dll
+*.so
+*.dylib
+*.lib
+*.a
+*.pdb
+*.exp
+*.ilk
+*.idb
+*.i64
+*.fxo
+*.cso
+*.dxbc
+*.dxil
+*.spv
+*.obj
+*.o
+*.asm
+*.cod
+*.bin
+*.big
+*.bak
+*.orig
+*.tmp
+*.temp
+*.log
+*.cache
+*.pyc
+__pycache__/
+.env
+.env.*
+*.key
+*.pem
+*.pfx
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.bmp
+*.tga
+*.dds
+*.hdr
+*.exr
+*.rdc
+*.pix
+*.PixRun
+*.trace
+*.zip
+*.7z
+*.rar
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# 3. Root whitelist
+!.gitignore
+!README.md
+!ingame.scrapeo
+!compile_and_pack_big.py
+!HLSL/
+!tools/
+
+# 4. HLSL/: track ONLY active compilable .FX shaders and .FXH/.fxh headers
+HLSL/*
+!HLSL/*.FX
+!HLSL/*.fx
+!HLSL/*.FXH
+!HLSL/*.fxh
+
+# 5. tools/: track ONLY required compiler & validation scripts
+tools/*
+!tools/fxc.exe
+!tools/check_scrape.js
+!tools/validate_fxo_d3dx.py

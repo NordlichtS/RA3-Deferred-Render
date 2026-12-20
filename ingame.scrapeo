@@ -1,0 +1,1396 @@
+// ============================================================================
+// ingame.scrapeo — RA3 v1.12 Deferred Rendering SCRAPE Frame Pipeline
+// - Purpose: Orchestrates per-frame RT/Depth bindings, G-Buffer, Composite,
+//   Underwater Early-Z, Local Lights, Water, Forward Tail, and PostFX passes.
+// - Completed: Added BasicW3D*/DefaultW3D* registrations & overrides,
+//   DeferredPropEmissivePass, TerrainTileRefl, Underwater DepthBuffer+renderfullquad,
+//   256+64 FP16 Bloom, LinearizeGBufferDepth, SkyboxShader (Default/WaterReflection).
+// - Planned: Tune PBR/IBL Composite and future signed-format PostFX_Distortion refactor.
+// - Caveats: Every line MUST be < 256 bytes; use // comments only (no /* */);
+//   callproc does not save state; Particle/Laser must remain un-overridden.
+// ============================================================================
+# 1 "c:\\bf_ra3_qabuild_eala-build20\\ra3\\run\\shaders\\ingame.scrape"
+ 
+ 
+ 
+ 
+ 
+
+var camera Viewer
+
+# 1 "c:/bf_ra3_qabuild_eala-build20/ra3/run/shaders/Common.scrapeh" 1
+ 
+ 
+ 
+ 
+ 
+
+
+
+ 
+ 
+ 
+
+ 
+
+
+
+	
+
+
+
+
+
+ 
+var surface FrameBuffer color0
+var surface DepthBuffer depth
+
+
+	var surface FrameRenderTarget edram $WW3D.FrameBufferSize.x $WW3D.FrameBufferSize.y $WW3D.FrameRenderTargetSurfaceFormat
+
+	// MSAA disabled for Deferred Shading
+	// var surface FrameDepthBuffer edramdepth $WW3D.FrameBufferSizeIfAntiAliasing.x $WW3D.FrameBufferSizeIfAntiAliasing.y D24S8 $WW3D.AntiAliasingMode
+
+
+
+
+
+
+proc updateFrameRenderTargetToUse
+	if WW3D IsHdrEnabled
+		setbool WW3D IsUsingFrameRenderTarget true
+	else
+		setbool WW3D IsUsingFrameRenderTarget false
+	endif
+endproc
+
+proc setFrameRenderTarget
+	if WW3D IsUsingFrameRenderTarget
+		settarget 0 FrameRenderTarget
+	else
+		settarget 0 FrameBuffer
+	endif
+endproc
+
+proc setFrameDepthBuffer
+	setdepth DepthBuffer
+endproc
+
+
+ 
+proc renderBinsUnit
+	renderbin UnitPlayer0
+	renderbin UnitPlayer1
+	renderbin UnitPlayer2
+	renderbin UnitPlayer3
+	renderbin UnitPlayer4
+	renderbin UnitPlayer5
+	renderbin UnitPlayer6
+	renderbin UnitPlayer7
+	renderbin UnitPlayer8
+	renderbin UnitPlayer9
+	renderbin UnitPlayer10
+	renderbin UnitPlayer11
+	renderbin UnitPlayer12
+	renderbin UnitPlayer13
+	renderbin UnitPlayer14
+	renderbin UnitPlayer15
+	renderbin UnitPlayer16
+	renderbin UnitPlayer17
+	renderbin UnitPlayer18
+	renderbin UnitPlayer19
+endproc
+
+proc renderBinsStaticSort
+	 
+ 
+	renderbin StaticSort4
+	renderbin StaticSort3
+	renderbin StaticSort2
+	renderbin StaticSort1
+endproc
+
+proc renderBinsStructureOutline
+	renderbin StructureOutlineSelected
+	renderbin StructureOutlineHoverAttack
+	renderbin StructureOutlineHoverSelect
+endproc
+	
+proc renderBinsUnitOutline
+	renderbin UnitOutlineSelected
+	renderbin UnitOutlineHoverAttack
+	renderbin UnitOutlineHoverSelect
+endproc	
+
+ 
+ 
+ 
+
+var texture FXDistortionFractal FXDistortionFractal01
+var texture FXJapanBuildMask FXJapanBuildMask
+var texture FXChronoRift FXChronoRift
+var texture FXIronCurtain FXIronCurtain
+var texture FXLightningTeslaHit FXLightningTeslaHit
+var texture FXFilmLut FXFilmLut
+
+proc initCustomTextures
+	settexture WW3D FXDistortionFractal FXDistortionFractal  
+	settexture WW3D FXJapanBuildMask FXJapanBuildMask  
+	settexture WW3D FXChronoRift FXChronoRift  
+	settexture WW3D FXIronCurtain FXIronCurtain  
+	settexture WW3D FXLightningTeslaHit FXLightningTeslaHit  
+	settexture PostEffect LookupTable.FilmTonemapping FXFilmLut
+endproc
+
+// Map environment cubemap (from Terrain.EnvironmentTexture; override with custom cube asset if needed)
+var texturecube MapEnvironment fromscope Terrain EnvironmentTexture
+// var texturecube MapEnvironment EVSunset2
+
+proc SetupPbrEnvironmentTexture
+	settexture Lanyi EnvironmentTexture MapEnvironment
+endproc
+
+// Deferred Terrain 4-MRT Demo resources (RT0=A8R8G8B8, RT1=A8R8G8B8, RT2=G16R16 16-16 UNORM, RT3=R32F)
+var texture RA3DR_GBuffer0 $WW3D.FrameBufferSize.x $WW3D.FrameBufferSize.y A8R8G8B8
+var texture RA3DR_GBuffer1 $WW3D.FrameBufferSize.x $WW3D.FrameBufferSize.y A8R8G8B8
+var texture RA3DR_GBuffer2 $WW3D.FrameBufferSize.x $WW3D.FrameBufferSize.y G16R16
+var texture RA3DR_GBuffer3 $WW3D.FrameBufferSize.x $WW3D.FrameBufferSize.y R32F
+var shader DeferredSunAmbientShader DeferredSunAmbient.fx
+// var shader DeferredDebugShader DeferredDebug.fx
+var shader SkyboxShader Skybox.fx
+var shader DeferredUnderwaterShader DeferredUnderwater.fx
+var shader TerrainShader Terrain.fx
+var shader ObjGenericShader objectsgeneric.fx
+var shader ObjAlliedShader objectsallied.fx
+var shader ObjSovietShader objectssoviet.fx
+var shader ObjJapanShader objectsjapan.fx
+var shader ObjPBRShader objectspbr.fx
+var shader ObjAlliedTreadShader objectsalliedtread.fx
+var shader ObjLightmapShader objectsgenericlightmap.fx
+var shader ObjRoadsShader objectsroads.fx
+var shader NormalMappedShader normalmapped.fx
+var shader BldgGenericShader buildingsgeneric.fx
+var shader BldgAlliedShader buildingsallied.fx
+var shader BldgSovietShader buildingssoviet.fx
+var shader BldgJapanShader buildingsjapan.fx
+var shader BldgDmgFillShader buildingsgenericdamagefill.fx
+var shader BldgJapanBuildupShader buildingsjapanbuildup.fx
+var shader ObjFrozenShader objectsfrozen.fx
+var shader ObjFactionFrozenShader objectsfactionfrozen.fx
+var shader BldgGenericFrozenShader buildingsgenericfrozen.fx
+var shader BldgFactionFrozenShader buildingsfactionfrozen.fx
+var shader ObjIronCurtainShader objectsironcurtain.fx
+var shader ObjTeslaShader objectstesla.fx
+var shader ObjTerrainShader objectsterrain.fx
+var shader InfantryShader infantry.fx
+var shader InfantryFrozenShader infantryfrozen.fx
+var shader TreeShader tree.fx
+var shader TreeSwayShader treesway.fx
+var shader BasicW3DShader BasicW3D.fx
+var shader BasicW3DHDRShader BasicW3DSupportHDR.fx
+var shader DefaultW3DShader DefaultW3D.fx
+var shader DefaultW3DNoFogShader DefaultW3DNoFogNoCloud.fx
+
+
+# 9 "c:\\bf_ra3_qabuild_eala-build20\\ra3\\run\\shaders\\ingame.scrape" 2
+
+# 1 "c:/bf_ra3_qabuild_eala-build20/ra3/run/shaders/Shadow.scrapeh" 1
+ 
+ 
+ 
+ 
+ 
+
+
+
+ 
+ 
+ 
+
+ 
+var texture ShadowMapTexture $Sas.Shadow[0].MapSize $Sas.Shadow[0].MapSize L16
+
+
+
+	
+	var surface ShadowMapDepthBuffer edramdepth $Sas.Shadow[0].MapSize $Sas.Shadow[0].MapSize D24S8
+	
+
+
+
+
+
+
+
+
+var camera ShadowMap
+
+ 
+proc renderShadowCasters
+	if DebugToggle BaselineRendering.IsEnabled
+		if DebugToggle TerrainCaster.IsEnabled
+			renderTerrain 
+		endif
+	endif
+
+	 
+	renderbin TerrainLikeGroundObject
+
+	renderbin Bridge
+	
+	if DebugToggle BaselineRendering.IsEnabled
+		renderProps
+	endif
+
+	beginevent RenderCasters_Units
+		callproc renderBinsUnit
+		callproc renderBinsUnitOutline
+	endevent RenderCasters_Units
+
+	renderbin Solid
+
+	if DebugToggle StructureCaster.IsEnabled
+		beginevent RenderCasters_Structures
+			renderbin Structure
+			callproc renderBinsStructureOutline
+		endevent RenderCasters_Structures
+	endif
+
+	renderbin StaticSort5 					 
+	callproc renderBinsStaticSort
+	renderbin Transparent
+	renderTransparentOutlineObjects
+
+endproc
+
+proc updateShadowTexture
+	if Sas ShadowMappingEnabled
+		beginevent UpdateShadowMap
+		
+		settarget 0 ShadowMapTexture
+		setdepth ShadowMapDepthBuffer
+		
+		shadowMap.beginUpdate
+		beginShadowOverrideTechnique
+		
+		setclearcolor		1 1 1 1
+		setcleardepth       1.0
+		clear
+		
+		setcamera ShadowMap
+		visibleobjects ShadowMap
+		
+		callproc renderShadowCasters
+
+		endShadowOverrideTechnique
+		shadowMap.endUpdate
+		
+
+
+
+	
+		endevent UpdateShadowMap
+	endif  
+endproc
+
+
+# 10 "c:\\bf_ra3_qabuild_eala-build20\\ra3\\run\\shaders\\ingame.scrape" 2
+
+# 1 "c:/bf_ra3_qabuild_eala-build20/ra3/run/shaders/PostFX.scrapeh" 1
+ 
+ 
+ 
+ 
+ 
+
+
+
+ 
+ 
+ 
+var texture PostEffectFrameBufferTexture $PostEffect.FrameBufferSize.x $PostEffect.FrameBufferSize.y $WW3D.FrameRenderTargetTextureFormat
+var texture RA3DR_BloomInnerHistory 256 256 A16B16G16R16F
+var texture RA3DR_BloomInnerWork 256 256 A16B16G16R16F
+var texture RA3DR_BloomOuterHistory 64 64 A16B16G16R16F
+var texture RA3DR_BloomOuterWork 64 64 A16B16G16R16F
+
+
+
+
+
+
+
+	
+	
+
+
+ 
+proc copyFrameBufferToTexture
+		
+
+
+		if WW3D IsUsingFrameRenderTarget
+			stretchrect FrameRenderTarget PostEffectFrameBufferTexture
+		else
+			stretchrect FrameBuffer PostEffectFrameBufferTexture
+		endif
+	
+endproc
+
+# 1 "c:/bf_ra3_qabuild_eala-build20/ra3/run/shaders/PostFX_LookupTable.scrapeh" 1
+ 
+ 
+ 
+ 
+ 
+
+
+
+ 
+ 
+ 
+
+var shader PostEffectLookupTableShader PostFX_LookupTable.fx
+
+proc PostEffectLookupTable
+	beginevent UpdatePostFXLookupTable
+
+	if PostEffect LookupTable.IsEnabled
+		ifnot PostEffect Bloom.IsEnabled
+			callproc copyFrameBufferToTexture
+		endif
+
+		setdepth DepthBuffer
+		settarget 0 FrameBuffer
+
+		settexture PostEffect FrameBufferTexture PostEffectFrameBufferTexture
+
+		if PostEffect Bloom.IsEnabled
+			settexture Deferred BloomInner RA3DR_BloomInnerHistory
+			settexture Deferred BloomOuter RA3DR_BloomOuterHistory
+			setshader PostEffectLookupTableShader DefaultBloom
+		else
+			setshader PostEffectLookupTableShader Default
+		endif
+		renderfullquad
+	else
+		if PostEffect Bloom.IsEnabled
+			setdepth DepthBuffer
+			settarget 0 FrameBuffer
+
+			settexture PostEffect FrameBufferTexture PostEffectFrameBufferTexture
+			settexture Deferred BloomInner RA3DR_BloomInnerHistory
+			settexture Deferred BloomOuter RA3DR_BloomOuterHistory
+
+			setshader PostEffectLookupTableShader ResolveOnlyBloom
+			renderfullquad
+		elif WW3D IsUsingFrameRenderTarget
+			callproc copyFrameBufferToTexture
+
+			setdepth DepthBuffer
+			settarget 0 FrameBuffer
+
+			settexture PostEffect FrameBufferTexture PostEffectFrameBufferTexture
+
+			setshader PostEffectLookupTableShader ResolveOnly
+			renderfullquad
+		endif
+	endif
+
+	endevent UpdatePostFXLookupTable
+endproc
+
+
+# 37 "c:/bf_ra3_qabuild_eala-build20/ra3/run/shaders/PostFX.scrapeh" 2
+
+# 1 "c:/bf_ra3_qabuild_eala-build20/ra3/run/shaders/PostFX_Distortion.scrapeh" 1
+ 
+ 
+ 
+ 
+ 
+
+
+
+
+ 
+ 
+ 
+
+var texture DistortionOffsetTexture $PostEffect.FrameBufferSize.x $PostEffect.FrameBufferSize.y A8R8G8B8
+
+var shader PostEffectDistortionShader PostFX_Distortion.fx
+
+proc PostEffectDistortion
+	if PostEffect Distortion.IsEnabled
+		beginevent UpdatePostFXDistortion
+		
+		callproc copyFrameBufferToTexture
+
+		setclearcolor 0.5 0.5 1 1
+		clearcolor  
+		
+		renderbin Distorter
+	
+		renderbin Distorter 1
+
+		renderDistortionLasers
+		 
+
+
+
+
+		if WW3D IsUsingFrameRenderTarget
+			stretchrect FrameRenderTarget DistortionOffsetTexture
+		else
+			stretchrect FrameBuffer DistortionOffsetTexture
+		endif
+
+
+		settexture PostEffect FrameBufferTexture PostEffectFrameBufferTexture
+		settexture PostEffect Distortion.DistortionOffsetTexture DistortionOffsetTexture
+		
+		setshader PostEffectDistortionShader
+		renderquad
+		
+		endevent UpdatePostFXDistortion
+	endif
+endproc
+
+
+# 38 "c:/bf_ra3_qabuild_eala-build20/ra3/run/shaders/PostFX.scrapeh" 2
+
+# 1 "c:/bf_ra3_qabuild_eala-build20/ra3/run/shaders/PostFX_Bloom.scrapeh" 1
+ 
+ 
+ 
+ 
+ 
+
+
+
+ 
+ 
+ 
+
+var shader PostEffectBloomShader PostFX_Bloom.fx
+
+ 
+ 
+ 
+
+
+
+	
+	
+	
+	
+	
+	
+# 67 "c:/bf_ra3_qabuild_eala-build20/ra3/run/shaders/PostFX_Bloom.scrapeh"
+
+
+
+
+
+proc PostEffectBloom
+	if PostEffect Bloom.IsEnabled
+		beginevent UpdatePostFXBloom
+
+		callproc copyFrameBufferToTexture
+
+		setdepth NULL
+
+		settarget 0 RA3DR_BloomInnerWork
+		settexture PostEffect FrameBufferTexture PostEffectFrameBufferTexture
+		settexture Deferred BloomInnerHistory RA3DR_BloomInnerHistory
+		setshader PostEffectBloomShader TemporalBloomInnerUpdate
+		renderfullquad
+		stretchrect RA3DR_BloomInnerWork RA3DR_BloomInnerHistory
+
+		settarget 0 RA3DR_BloomOuterWork
+		settexture PostEffect Bloom.SourceTexture RA3DR_BloomInnerHistory
+		settexture Deferred BloomOuterHistory RA3DR_BloomOuterHistory
+		setshader PostEffectBloomShader TemporalBloomOuterUpdate
+		renderfullquad
+		stretchrect RA3DR_BloomOuterWork RA3DR_BloomOuterHistory
+
+		callproc setFrameRenderTarget
+		callproc setFrameDepthBuffer
+
+		endevent UpdatePostFXBloom
+	endif
+endproc
+
+
+# 39 "c:/bf_ra3_qabuild_eala-build20/ra3/run/shaders/PostFX.scrapeh" 2
+
+
+proc renderPostEffects
+    beginevent RenderPostEffects
+
+
+
+
+
+
+	    callproc PostEffectDistortion
+	    callproc PostEffectBloom
+	    callproc PostEffectLookupTable
+    endevent RenderPostEffects
+endproc
+
+
+# 11 "c:\\bf_ra3_qabuild_eala-build20\\ra3\\run\\shaders\\ingame.scrape" 2
+
+# 1 "c:/bf_ra3_qabuild_eala-build20/ra3/run/shaders/DepthMap.scrapeh" 1
+ 
+ 
+ 
+ 
+ 
+
+
+
+ 
+ 
+ 
+
+ 
+var texture DepthTextureLinear $PostEffect.FrameBufferSize.x $PostEffect.FrameBufferSize.y R32F
+
+
+# 12 "c:\\bf_ra3_qabuild_eala-build20\\ra3\\run\\shaders\\ingame.scrape" 2
+
+# 1 "c:/bf_ra3_qabuild_eala-build20/ra3/run/shaders/WaterReflection.scrapeh" 1
+ 
+ 
+ 
+ 
+ 
+
+
+
+ 
+ 
+ 
+
+
+
+var texture WaterReflectionTexture 512 512 $WW3D.FrameRenderTargetTextureFormat
+
+
+	
+
+
+
+
+var camera Reflection
+
+proc updateWaterReflection
+	if Water IsReflectionVisible
+		beginevent UpdateWaterReflection
+		
+		 
+		 
+		setbool Particle ReallyRenderSoftParticles false
+		
+		setdepth DepthBuffer	 
+		settarget 0 WaterReflectionTexture
+		
+		setclearcolor		0 0 0 1
+		setcleardepth       1.0
+		clear
+
+		setcamera Reflection
+		setshader SkyboxShader WaterReflection
+		renderfullquad
+		visibleobjects Reflection
+		
+		if DebugToggle BaselineRendering.IsEnabled
+			if DebugToggle TerrainReflection.IsEnabled
+				setshaderoverride TerrainShader TerrainTileRefl
+				renderTerrain
+				clearshaderoverride TerrainShader
+			endif
+
+			 
+			renderbin TerrainLikeGroundObject
+		endif
+
+		renderbin Bridge
+		
+        beginevent RenderCasters_Units
+		    callproc renderBinsUnit
+		    callproc renderBinsUnitOutline
+        endevent RenderCasters_Units
+
+		if DebugToggle BaselineRendering.IsEnabled
+			renderbin Solid
+		endif
+
+		if DebugToggle BaselineRendering.IsEnabled
+			if DebugToggle StructureReflection.IsEnabled
+				beginevent RenderCasters_Structures
+					renderbin Structure
+					callproc renderBinsStructureOutline
+				endevent RenderCasters_Structures
+			endif
+		endif
+
+		renderbin StaticSort5  
+		callproc renderBinsStaticSort
+		renderbin Transparent
+		renderParticles
+		renderTracers
+		renderLasers
+		renderConnectionLines
+				
+
+
+
+
+		settexture Water ReflectionTexture WaterReflectionTexture
+		
+		setbool Particle ReallyRenderSoftParticles true
+		
+		endevent UpdateWaterReflection
+	else
+		 
+	endif
+endproc
+
+proc updateWaterRefraction
+	if Water IsRefractionVisible
+		 
+
+
+
+		if WW3D IsUsingFrameRenderTarget
+			stretchrect FrameRenderTarget PostEffectFrameBufferTexture
+		else
+			stretchrect FrameBuffer PostEffectFrameBufferTexture
+		endif
+
+		
+		settexture Water RefractionTexture PostEffectFrameBufferTexture
+	else
+		 
+	endif
+endproc
+
+
+# 13 "c:\\bf_ra3_qabuild_eala-build20\\ra3\\run\\shaders\\ingame.scrape" 2
+
+# 1 "c:/bf_ra3_qabuild_eala-build20/ra3/run/shaders/OceanDisplacement.scrapeh" 1
+ 
+ 
+ 
+ 
+ 
+
+
+
+ 
+ 
+ 
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+var texture OceanDisplacementTexture 1024 1024 A16B16G16R16F
+
+
+	
+
+	 
+	var texture OceanDisplacementTexture2 1024 1024 A16B16G16R16F
+	
+
+
+
+
+
+var shader OceanDisplacementShader OceanDisplacement.fx
+
+var camera OceanDisplacement
+
+
+
+var texture StaticOceanDisplacementTexture Octave3_NRM
+
+proc updateOceanDisplacement
+
+        settexture Water StaticDisplacementTexture StaticOceanDisplacementTexture
+
+
+	if Water IsReflectionVisible
+		beginevent UpdateWaterDisplacement
+		
+		setfloat Water DisplacementTextureSize 1024
+		
+		settarget 0 OceanDisplacementTexture
+		setdepth NULL
+		
+
+
+
+		setclearcolor		0 0 0 0
+
+		clearcolor
+
+		setcamera OceanDisplacement
+		
+		renderWaterDisplacement
+		
+		renderbin OceanDisplacement
+		renderbin OceanDisplacement 1
+
+		setshader OceanDisplacementShader StaticDisplacement
+		renderquad
+
+		settexture Water DisplacementTexture OceanDisplacementTexture
+		
+
+
+
+		settarget 0 OceanDisplacementTexture2
+
+
+		setshader OceanDisplacementShader BlurU
+		renderquad
+
+
+
+
+		settexture Water DisplacementTexture OceanDisplacementTexture2
+
+		settarget 0 OceanDisplacementTexture
+
+
+		setshader OceanDisplacementShader BlurV
+		renderquad
+
+
+
+
+		settexture Water DisplacementTexture OceanDisplacementTexture
+
+
+		endevent UpdateWaterDisplacement
+	endif
+
+
+
+endproc
+
+
+# 14 "c:\\bf_ra3_qabuild_eala-build20\\ra3\\run\\shaders\\ingame.scrape" 2
+
+# 1 "c:/bf_ra3_qabuild_eala-build20/ra3/run/shaders/UnderwaterDeferred.scrapeh" 1
+ 
+ 
+ 
+ 
+ 
+
+
+
+var shader UnderwaterDeferredShader UnderwaterDeferred.fx
+
+var texture DepthLutTexture FXDepthLut
+var texture CausticsTexture FXCaustics
+
+proc renderUnderwaterDeferred
+	settexture Water DepthLutTexture DepthLutTexture
+	settexture Water CausticsTexture CausticsTexture
+
+	if Water IsReflectionVisible
+		beginevent RenderUnderwaterDeferred
+		
+		setshader UnderwaterDeferredShader Tint
+		renderquad
+
+		if DebugToggle RenderCaustics.IsEnabled
+			setshader UnderwaterDeferredShader Caustics
+			renderquad
+		endif
+
+		endevent RenderUnderwaterDeferred
+	endif
+endproc
+
+// Deferred override helpers (Group A + Group B into GBuffer; Group A only into LightPass)
+proc setDeferredGBufferOverrides
+	setshaderoverride ObjGenericShader GBuffer
+	setshaderoverride ObjAlliedShader GBuffer
+	setshaderoverride ObjSovietShader GBuffer
+	setshaderoverride ObjJapanShader GBuffer
+	setshaderoverride ObjPBRShader GBuffer
+	setshaderoverride ObjAlliedTreadShader GBuffer
+	setshaderoverride ObjLightmapShader GBuffer
+	setshaderoverride ObjRoadsShader GBuffer
+	setshaderoverride NormalMappedShader GBuffer
+	setshaderoverride BldgGenericShader GBuffer
+	setshaderoverride BldgAlliedShader GBuffer
+	setshaderoverride BldgSovietShader GBuffer
+	setshaderoverride BldgJapanShader GBuffer
+	setshaderoverride BldgDmgFillShader GBuffer
+	setshaderoverride BldgJapanBuildupShader GBuffer
+	setshaderoverride ObjFrozenShader GBuffer
+	setshaderoverride ObjFactionFrozenShader GBuffer
+	setshaderoverride BldgGenericFrozenShader GBuffer
+	setshaderoverride BldgFactionFrozenShader GBuffer
+	setshaderoverride ObjIronCurtainShader GBuffer
+	setshaderoverride ObjTeslaShader GBuffer
+	setshaderoverride ObjTerrainShader GBuffer
+	setshaderoverride InfantryShader GBuffer
+	setshaderoverride InfantryFrozenShader GBuffer
+	setshaderoverride TreeShader GBuffer
+	setshaderoverride TreeSwayShader GBuffer
+	setshaderoverride BasicW3DShader GBuffer
+	setshaderoverride BasicW3DHDRShader GBuffer
+	setshaderoverride DefaultW3DShader Skip
+	setshaderoverride DefaultW3DNoFogShader Skip
+endproc
+
+proc clearDeferredGBufferOverrides
+	clearshaderoverride ObjGenericShader
+	clearshaderoverride ObjAlliedShader
+	clearshaderoverride ObjSovietShader
+	clearshaderoverride ObjJapanShader
+	clearshaderoverride ObjPBRShader
+	clearshaderoverride ObjAlliedTreadShader
+	clearshaderoverride ObjLightmapShader
+	clearshaderoverride ObjRoadsShader
+	clearshaderoverride NormalMappedShader
+	clearshaderoverride BldgGenericShader
+	clearshaderoverride BldgAlliedShader
+	clearshaderoverride BldgSovietShader
+	clearshaderoverride BldgJapanShader
+	clearshaderoverride BldgDmgFillShader
+	clearshaderoverride BldgJapanBuildupShader
+	clearshaderoverride ObjFrozenShader
+	clearshaderoverride ObjFactionFrozenShader
+	clearshaderoverride BldgGenericFrozenShader
+	clearshaderoverride BldgFactionFrozenShader
+	clearshaderoverride ObjIronCurtainShader
+	clearshaderoverride ObjTeslaShader
+	clearshaderoverride ObjTerrainShader
+	clearshaderoverride InfantryShader
+	clearshaderoverride InfantryFrozenShader
+	clearshaderoverride TreeShader
+	clearshaderoverride TreeSwayShader
+	clearshaderoverride BasicW3DShader
+	clearshaderoverride BasicW3DHDRShader
+	clearshaderoverride DefaultW3DShader
+	clearshaderoverride DefaultW3DNoFogShader
+endproc
+
+proc setDeferredLightPassOverrides
+	setshaderoverride ObjGenericShader LightPass
+	setshaderoverride ObjAlliedShader LightPass
+	setshaderoverride ObjSovietShader LightPass
+	setshaderoverride ObjJapanShader LightPass
+	setshaderoverride ObjPBRShader LightPass
+	setshaderoverride ObjAlliedTreadShader LightPass
+	setshaderoverride ObjLightmapShader LightPass
+	setshaderoverride ObjRoadsShader LightPass
+	setshaderoverride NormalMappedShader LightPass
+	setshaderoverride BldgGenericShader LightPass
+	setshaderoverride BldgAlliedShader LightPass
+	setshaderoverride BldgSovietShader LightPass
+	setshaderoverride BldgJapanShader LightPass
+	setshaderoverride BldgDmgFillShader LightPass
+	setshaderoverride BldgJapanBuildupShader LightPass
+	setshaderoverride ObjFrozenShader LightPass
+	setshaderoverride ObjFactionFrozenShader LightPass
+	setshaderoverride BldgGenericFrozenShader LightPass
+	setshaderoverride BldgFactionFrozenShader LightPass
+	setshaderoverride ObjIronCurtainShader LightPass
+	setshaderoverride ObjTeslaShader LightPass
+	setshaderoverride ObjTerrainShader LightPass
+	setshaderoverride InfantryShader LightPass
+	setshaderoverride InfantryFrozenShader LightPass
+	setshaderoverride TreeShader LightPass
+	setshaderoverride TreeSwayShader LightPass
+	setshaderoverride BasicW3DShader LightPass
+	setshaderoverride BasicW3DHDRShader LightPass
+endproc
+
+proc clearDeferredLightPassOverrides
+	clearshaderoverride ObjGenericShader
+	clearshaderoverride ObjAlliedShader
+	clearshaderoverride ObjSovietShader
+	clearshaderoverride ObjJapanShader
+	clearshaderoverride ObjPBRShader
+	clearshaderoverride ObjAlliedTreadShader
+	clearshaderoverride ObjLightmapShader
+	clearshaderoverride ObjRoadsShader
+	clearshaderoverride NormalMappedShader
+	clearshaderoverride BldgGenericShader
+	clearshaderoverride BldgAlliedShader
+	clearshaderoverride BldgSovietShader
+	clearshaderoverride BldgJapanShader
+	clearshaderoverride BldgDmgFillShader
+	clearshaderoverride BldgJapanBuildupShader
+	clearshaderoverride ObjFrozenShader
+	clearshaderoverride ObjFactionFrozenShader
+	clearshaderoverride BldgGenericFrozenShader
+	clearshaderoverride BldgFactionFrozenShader
+	clearshaderoverride ObjIronCurtainShader
+	clearshaderoverride ObjTeslaShader
+	clearshaderoverride ObjTerrainShader
+	clearshaderoverride InfantryShader
+	clearshaderoverride InfantryFrozenShader
+	clearshaderoverride TreeShader
+	clearshaderoverride TreeSwayShader
+	clearshaderoverride BasicW3DShader
+	clearshaderoverride BasicW3DHDRShader
+endproc
+
+// Prop Emissive pass: ObjLightmap/BasicW3D*/Infantry->LightPass, DefaultW3D*->Default, others->Skip
+proc setDeferredPropEmissiveOverrides
+	setshaderoverride ObjGenericShader Skip
+	setshaderoverride ObjAlliedShader Skip
+	setshaderoverride ObjSovietShader Skip
+	setshaderoverride ObjJapanShader Skip
+	setshaderoverride ObjPBRShader LightPass
+	setshaderoverride ObjAlliedTreadShader Skip
+	setshaderoverride ObjLightmapShader LightPass
+	setshaderoverride ObjRoadsShader Skip
+	setshaderoverride NormalMappedShader Skip
+	setshaderoverride BldgGenericShader Skip
+	setshaderoverride BldgAlliedShader Skip
+	setshaderoverride BldgSovietShader Skip
+	setshaderoverride BldgJapanShader Skip
+	setshaderoverride BldgDmgFillShader Skip
+	setshaderoverride BldgJapanBuildupShader Skip
+	setshaderoverride ObjFrozenShader Skip
+	setshaderoverride ObjFactionFrozenShader Skip
+	setshaderoverride BldgGenericFrozenShader Skip
+	setshaderoverride BldgFactionFrozenShader Skip
+	setshaderoverride ObjIronCurtainShader Skip
+	setshaderoverride ObjTeslaShader Skip
+	setshaderoverride ObjTerrainShader Skip
+	setshaderoverride InfantryShader LightPass
+	setshaderoverride InfantryFrozenShader Skip
+	setshaderoverride TreeShader Skip
+	setshaderoverride TreeSwayShader Skip
+	setshaderoverride BasicW3DShader LightPass
+	setshaderoverride BasicW3DHDRShader LightPass
+endproc
+
+proc clearDeferredPropEmissiveOverrides
+	clearshaderoverride ObjGenericShader
+	clearshaderoverride ObjAlliedShader
+	clearshaderoverride ObjSovietShader
+	clearshaderoverride ObjJapanShader
+	clearshaderoverride ObjPBRShader
+	clearshaderoverride ObjAlliedTreadShader
+	clearshaderoverride ObjLightmapShader
+	clearshaderoverride ObjRoadsShader
+	clearshaderoverride NormalMappedShader
+	clearshaderoverride BldgGenericShader
+	clearshaderoverride BldgAlliedShader
+	clearshaderoverride BldgSovietShader
+	clearshaderoverride BldgJapanShader
+	clearshaderoverride BldgDmgFillShader
+	clearshaderoverride BldgJapanBuildupShader
+	clearshaderoverride ObjFrozenShader
+	clearshaderoverride ObjFactionFrozenShader
+	clearshaderoverride BldgGenericFrozenShader
+	clearshaderoverride BldgFactionFrozenShader
+	clearshaderoverride ObjIronCurtainShader
+	clearshaderoverride ObjTeslaShader
+	clearshaderoverride ObjTerrainShader
+	clearshaderoverride InfantryShader
+	clearshaderoverride InfantryFrozenShader
+	clearshaderoverride TreeShader
+	clearshaderoverride TreeSwayShader
+	clearshaderoverride BasicW3DShader
+	clearshaderoverride BasicW3DHDRShader
+endproc
+
+// Deferred procs placed after ShadowMapTexture & DepthLutTexture declarations (avoids SCRAPE forward-ref NULL)
+proc renderDeferredGBufferAndSunAmbient
+	beginevent TerrainGBufferPass
+	setdepth DepthBuffer
+	settarget 0 RA3DR_GBuffer3
+	setclearcolor 1 1 1 1
+	setcleardepth 1.0
+	clear
+
+	settarget 0 RA3DR_GBuffer0
+	settarget 1 RA3DR_GBuffer1
+	settarget 2 RA3DR_GBuffer2
+	setclearcolor 0 0 0 0
+	clearcolor
+
+	settarget 3 RA3DR_GBuffer3
+	setcamera Viewer
+	visibleobjects Frame
+	setshaderoverride TerrainShader TerrainTileMRT
+	renderTerrain
+	clearshaderoverride TerrainShader
+
+	// Unbind RT3 (R32F) so Road and Scorch blend into 3-MRT RT0..2 with ColorWriteEnable=7
+	settarget 3 NULL
+	setshaderoverride TerrainShader RoadMRT
+	renderRoads
+	clearshaderoverride TerrainShader
+	setshaderoverride TerrainShader ScorchMRT
+	renderScorchMarks
+	clearshaderoverride TerrainShader
+
+	// Re-bind RT3 and render all Group A + Group B opaque scene objects into 4-MRT G-Buffer
+	settarget 3 RA3DR_GBuffer3
+	callproc setDeferredGBufferOverrides
+	renderbin TerrainLikeGroundObject
+	renderbin Bridge
+	renderProps
+	renderUnits
+	renderbin Solid
+	renderStructures
+	callproc clearDeferredGBufferOverrides
+
+	settarget 1 NULL
+	settarget 2 NULL
+	settarget 3 NULL
+	endevent TerrainGBufferPass
+
+	beginevent LinearizeGBufferDepth
+	setdepth NULL
+	settarget 0 DepthTextureLinear
+	settexture Deferred GBuffer3 RA3DR_GBuffer3
+	setcamera Viewer
+	setshader DeferredSunAmbientShader LinearizeDepth
+	renderfullquad
+	settexture WW3D DepthTexture DepthTextureLinear
+	endevent LinearizeGBufferDepth
+
+	beginevent TerrainDeferredComposite
+	callproc setFrameDepthBuffer
+	callproc setFrameRenderTarget
+	setclearcolor 0 0 0 1
+	clearcolor
+
+	setcamera Viewer
+	setshader SkyboxShader Default
+	renderfullquad
+
+	settexture Deferred GBuffer0 RA3DR_GBuffer0
+	settexture Deferred GBuffer1 RA3DR_GBuffer1
+	settexture Deferred GBuffer2 RA3DR_GBuffer2
+	if Sas ShadowMappingEnabled
+		settexture Sas Shadow[0].ShadowMap ShadowMapTexture
+	endif
+
+	setshader DeferredSunAmbientShader Default
+	// Debug G-Buffer view: comment DeferredSunAmbientShader above & uncomment DeferredDebugShader below
+	// setshader DeferredDebugShader Default
+	renderfullquad
+	endevent TerrainDeferredComposite
+
+	// Restore main targets without clearing DepthBuffer for remaining Forward opaque objects
+	callproc setFrameRenderTarget
+	callproc setFrameDepthBuffer
+	setcamera Viewer
+	visibleobjects Frame
+endproc
+
+proc renderUnderwaterFirstPass
+	if DebugToggle RenderUnderwater.IsEnabled
+		settexture Water DepthLutTexture DepthLutTexture
+		settexture Water CausticsTexture CausticsTexture
+		if Water IsReflectionVisible
+			beginevent RenderUnderwaterFirst
+			callproc setFrameDepthBuffer
+			callproc setFrameRenderTarget
+			setcamera Viewer
+			setshader DeferredUnderwaterShader TintHalf
+			renderfullquad
+			if DebugToggle RenderCaustics.IsEnabled
+				setshader DeferredUnderwaterShader Caustics
+				renderfullquad
+			endif
+			endevent RenderUnderwaterFirst
+		endif
+	endif
+endproc
+
+proc renderDeferredLocalLights
+	// Pass A: Objects/Buildings/Bridge/Solid 2nd-pass ZFunc=EQUAL PointLight[8] + write Stencil bit 2 (0x04)
+	beginevent DeferredObjectLightPass
+	callproc setFrameRenderTarget
+	callproc setFrameDepthBuffer
+	settexture Deferred GBuffer0 RA3DR_GBuffer0
+	settexture Deferred GBuffer1 RA3DR_GBuffer1
+	settexture Deferred GBuffer2 RA3DR_GBuffer2
+	settexture Deferred GBuffer3 RA3DR_GBuffer3
+	setcamera Viewer
+	visibleobjects Frame
+	callproc setDeferredLightPassOverrides
+	renderbin TerrainLikeGroundObject
+	renderbin Bridge
+	callproc renderBinsUnit
+	callproc renderBinsUnitOutline
+	renderbin Solid
+	renderbin Structure
+	callproc renderBinsStructureOutline
+	callproc clearDeferredLightPassOverrides
+	endevent DeferredObjectLightPass
+
+	// Pass A2: Prop Emissive/LightPass (ObjLightmap/BasicW3D* LightPass, DefaultW3D* Default, others Skip)
+	beginevent DeferredPropEmissivePass
+	callproc setDeferredPropEmissiveOverrides
+	renderProps
+	callproc clearDeferredPropEmissiveOverrides
+	endevent DeferredPropEmissivePass
+
+	// Pass B: Terrain/Props/Infantry/Foliage pseudo-tiled PointLight[8] (Hardware Early-Stencil bit 2 == 0)
+	beginevent TerrainPointLightPass
+	setdepth DepthBuffer
+	callproc setFrameRenderTarget
+	settexture Deferred GBuffer0 RA3DR_GBuffer0
+	settexture Deferred GBuffer1 RA3DR_GBuffer1
+	settexture Deferred GBuffer2 RA3DR_GBuffer2
+	setcamera Viewer
+	visibleobjects Frame
+	setshaderoverride TerrainShader TerrainPointLightMRT
+	renderTerrain
+	clearshaderoverride TerrainShader
+	endevent TerrainPointLightPass
+
+	// Clear Stencil bit 2 (0x04) before renderDecals while preserving bits 0..1, 3..6, 7
+	beginevent ClearDeferredLightStencil
+	setdepth DepthBuffer
+	callproc setFrameRenderTarget
+	setcamera Viewer
+	setshader DeferredSunAmbientShader ClearStencilBit2
+	renderfullquad
+	setdepth NULL
+	endevent ClearDeferredLightStencil
+endproc
+
+proc renderUnderwaterSecondPass
+	if DebugToggle RenderUnderwater.IsEnabled
+		if Water IsReflectionVisible
+			beginevent RenderUnderwaterSecond
+			callproc setFrameDepthBuffer
+			callproc setFrameRenderTarget
+			setcamera Viewer
+			setshader DeferredUnderwaterShader TintHalf
+			renderfullquad
+			endevent RenderUnderwaterSecond
+		endif
+	endif
+endproc
+
+
+# 15 "c:\\bf_ra3_qabuild_eala-build20\\ra3\\run\\shaders\\ingame.scrape" 2
+
+# 1 "c:/bf_ra3_qabuild_eala-build20/ra3/run/shaders/Outlines.scrapeh" 1
+ 
+ 
+ 
+ 
+ 
+
+
+
+
+
+# 22 "c:/bf_ra3_qabuild_eala-build20/ra3/run/shaders/Outlines.scrapeh"
+
+	
+	
+
+
+
+
+
+	 
+	 
+	var texture OutlineTextureFill $WW3D.FrameBufferSize.x $WW3D.FrameBufferSize.y A8R8G8B8
+
+	var texture OutlineTexture $WW3D.Outline.TextureSize.x $WW3D.Outline.TextureSize.y A8R8G8B8
+	
+
+# 52 "c:/bf_ra3_qabuild_eala-build20/ra3/run/shaders/Outlines.scrapeh"
+
+
+var shader OutlinesShader	Outlines.fx
+
+proc renderOutlines
+	if WW3D Outline.IsEnabled
+		beginevent RenderOutlines
+
+
+
+
+
+
+
+
+
+
+         
+         
+
+		 
+		 
+		settarget 0 OutlineTextureFill
+
+		callproc setFrameDepthBuffer
+
+		setclearcolor		0 0 0 0
+		clearcolor
+		
+		setcamera Viewer
+		
+		 
+		if WW3D Outline.IsSelectedBinPopulated
+			setshader OutlinesShader FillSelected
+			renderquad
+		endif
+		if WW3D Outline.IsHoverSelectBinPopulated
+			setshader OutlinesShader FillHoverSelect
+			renderquad
+		endif		
+		if WW3D Outline.IsHoverAttackBinPopulated
+			setshader OutlinesShader FillHoverAttack
+			renderquad
+		endif
+
+		settarget 0 OutlineTexture
+		setdepth NULL
+
+        settexture WW3D Outline.Texture OutlineTextureFill
+		setshader OutlinesShader BlurBox
+		renderquad
+		
+
+
+
+
+		
+		 
+		callproc setFrameRenderTarget
+		callproc setFrameDepthBuffer
+
+
+
+
+
+
+
+		
+		 
+		settexture WW3D Outline.Texture OutlineTexture
+		setshader OutlinesShader DrawWithStencil
+		renderquad
+
+		endevent RenderOutlines
+	endif
+endproc
+
+
+# 16 "c:\\bf_ra3_qabuild_eala-build20\\ra3\\run\\shaders\\ingame.scrape" 2
+
+
+
+
+
+
+
+ 
+ 
+ 
+proc InGame
+
+	setbool WW3D IsAntiAliasingEnabled false
+	callproc initCustomTextures
+	setbool Deferred IsEnabled true
+	
+	callproc updateFrameRenderTargetToUse
+
+	callproc updateShadowTexture
+	callproc SetupPbrEnvironmentTexture
+	callproc updateWaterReflection
+	callproc updateOceanDisplacement
+
+	beginevent UpdateFrameBuffer
+
+	callproc renderDeferredGBufferAndSunAmbient
+
+	// Remaining forward ground/sort items before UnderwaterFirstPass
+	renderTerrainTracks
+	renderbin StaticSort5
+
+	callproc renderUnderwaterFirstPass
+	callproc renderDeferredLocalLights
+	callproc renderUnderwaterSecondPass
+
+	// Restore main targets & DepthBuffer for Underwater particles, Water & Forward translucents
+	callproc setFrameRenderTarget
+	callproc setFrameDepthBuffer
+	setcamera Viewer
+	visibleobjects Frame
+
+	if DebugToggle RenderUnderwater.IsEnabled
+		beginevent RenderUnderwaterParticles
+			renderbin Underwater
+			renderbin Underwater 1
+		endevent RenderUnderwaterParticles
+	endif
+
+	// Zero-refraction pipeline: skip updateWaterRefraction; Ocean.FX blends ONE/ONE directly
+	renderWater
+	
+	renderDecals
+	
+	renderbin Transparent
+	
+	renderTransparentOutlineObjects
+
+	if DebugToggle RenderOutlines.IsEnabled
+		callproc renderOutlines	 
+	endif
+	
+	renderBehindBuildingMarkers
+
+	callproc renderBinsStaticSort
+	
+	setbool Particle ReallyRenderSoftParticles true
+	if DebugToggle RenderParticles.IsEnabled
+		renderParticles
+	endif
+
+	renderTerrainUI
+	renderTracers
+	renderLasers
+	renderConnectionLines
+	renderRain
+
+	callproc renderPostEffects  
+	
+	renderDebugSystems
+	renderTileFeedback
+	
+	renderIconLayers
+	renderUI
+	
+	renderDebugDisplays
+	
+	endevent UpdateFrameBuffer
+endproc
