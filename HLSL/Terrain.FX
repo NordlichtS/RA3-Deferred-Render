@@ -11,6 +11,7 @@ Terrain.FX — Direct World-Space Terrain, Road, Scorch & Pseudo-Tiled PointLigh
     migrated RT0 to zero-PS-sqrt 2x encoding (baseSrgb * sqrt(0.5)).
   * Added VS_CreateShadowMap worldPos.z -= 4.0 test for slope self-shadowing.
   * Added dual-pass TerrainTileRefl (P0 CCW black depth prefill + P1 CW reflection).
+  * Removed cyan test grid from PS_FallbackForward; aligned with linear-HDR flat-normal forward lighting.
 - Planned:
   * Verify worldPos.z -= 4.0 shadow shift in-game; align RT1/RT2 with final PBR G-Buffer spec.
 - Caveats:
@@ -359,8 +360,6 @@ static const int RenderingMode_Cliff       = 1;
 static const int RenderingMode_Road        = 2;
 static const int RenderingMode_Scorch      = 3;
 
-static const float  TERRAIN_FALLBACK_GRID_SIZE    = 16.0;
-static const float3 TERRAIN_FALLBACK_TINT         = float3(0.5, 1.0, 1.0);
 static const float  TERRAIN_CLIFF_INTERP_Z_MIN    = 0.70;    // Replace when interpolated vertex normal Z > 0.7
 static const float  TERRAIN_CLIFF_FLAT_Z_MAX      = 0.64;    // And geometric flat face normal Z < 0.64
 static const float  TERRAIN_PLIGHT_HDR_MAX        = 256.0;    // Safe FP16 upper bound for additive local light output
@@ -681,7 +680,7 @@ GBufferMRTBlendOut PS_GBufferOverlay3MRT(
     );
 }
 
-// Minimal forward fallback PS with cyan tint + 16-unit grid so fallback is visually unmistakable
+// Minimal linear-HDR flat-normal forward PS for TerrainTile/Cliff/Road/Scorch & WaterReflection (zero Shroud)
 float4 PS_FallbackForward(
     VSOutputDefault   i,
     uniform int       renderingMode,
@@ -701,10 +700,11 @@ float4 PS_FallbackForward(
         baseTextureValue   = lerp(baseTextureValue, texColor2, blendWeight.y);
     }
 
-    float3 WorldP     = i.WorldPE + EyePosition;
-    float2 macroUV    = WorldP.xy / (MapCellSize.xy * 64.0);
-    float3 macroColor = tex2D(MacroSamplerSampler, macroUV).rgb;
-    float3 baseColor  = baseTextureValue.xyz * macroColor;
+    float3 WorldP        = i.WorldPE + EyePosition;
+    float2 macroUV       = WorldP.xy / (MapCellSize.xy * 64.0);
+    float3 macroColor    = tex2D(MacroSamplerSampler, macroUV).rgb;
+    float3 baseColorSrgb = baseTextureValue.xyz * macroColor;
+    float3 baseLinear    = baseColorSrgb * baseColorSrgb;            // Gamma 2.0 sRGB -> linear
 
     float opacity = i.Color_Accent_Blend.w;
     if ((renderingMode == RenderingMode_Road) || (renderingMode == RenderingMode_Scorch))
@@ -716,7 +716,7 @@ float4 PS_FallbackForward(
         opacity = 1.0;
     }
 
-    float3 flatN = normalize(cross(ddx(i.WorldPE), ddy(i.WorldPE)));
+    float3 flatN = normalize(cross(ddy(i.WorldPE), ddx(i.WorldPE))); // Right-handed outward facet normal
     if (dot(flatN, -i.WorldPE) < 0.0)
     {
         flatN = -flatN;
@@ -727,12 +727,8 @@ float4 PS_FallbackForward(
         DirectionalLight[1].Color * (dot(flatN, DirectionalLight[1].Direction) * 0.5 + 0.5) +
         DirectionalLight[2].Color * (dot(flatN, DirectionalLight[2].Direction) * 0.5 + 0.5)
     );
-    float3 litColor   = baseColor * (AmbientLightColor + DirectionalLight[0].Color * sunLambert + fillLight);
-
-    float2 gridFrac = frac(WorldP.xy / TERRAIN_FALLBACK_GRID_SIZE);
-    float  isGrid   = ((gridFrac.x < (1.0 / 16.0)) || (gridFrac.y < (1.0 / 16.0))) ? (1.0) : (0.0);
-    float3 marked   = lerp(litColor * TERRAIN_FALLBACK_TINT, float3(0.0, 0.85, 0.85), isGrid * 0.45);
-    return float4(clamp(marked, 0.0, 64.0), opacity);
+    float3 litColor   = baseLinear * (DirectionalLight[0].Color * sunLambert + fillLight + AmbientLightColor);
+    return float4(clamp(litColor, 0.0, TERRAIN_PLIGHT_HDR_MAX), opacity);
 }
 
 // ============================================================================
