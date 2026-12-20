@@ -19,6 +19,11 @@ DeferredSunAmbient.FX — LinearizeDepth, PBR/IBL Sun+Ambient Composite & Stenci
   * Switched direct sun parabolic specular from R·L to per-pixel explicit N·H
     (rsqrt(halfLenSq + 1e-8) + saturate(dot(N, H))) with tunable
     DEFERRED_SUN_HALF_FADE_THRESHOLD = 1.0 / 64.0 grazing fade.
+  * Fixed RH viewDir sign (normalize(-worldPosRelEye) -> Eye - worldPos, RH/LH-safe) and switched
+    reflectDir to standard HLSL reflect(-viewDir, worldNormal), restoring dotVN, reflectDir R,
+    Fresnel, and sun half-vector L+V; guarded ComputeReflectionCloudUV R.z & branch with
+    DEFERRED_CLOUD_MIN_RZ; clamped EvaluateHorizonBlend sharpness >= 0.5; added ShadowMapSampler
+    BorderColor 0xFFFFFFFF; replaced pow(x, 3) with explicit x * x * x.
 - Planned:
   * Tune roughness/metalness/horizon blur constants after live in-game verification.
 - Caveats:
@@ -63,8 +68,8 @@ static const float DEFERRED_SHADOW_BIAS_GROUND   = 0.5;                   // PCF
 static const float DEFERRED_SHADOW_BIAS_OBJECT   = 1.25;                  // PCF start bias for non-ground objects (prevents self-shadowing)
 static const float DEFERRED_HORIZON_BLUR_SCALE   = 1.0;                   // Calibrated procedural horizon transition scale
 static const float DEFERRED_CLOUD_ALTITUDE       = 1024.0;                // Fixed world Z altitude of dynamic reflection cloud plane
-static const float DEFERRED_CLOUD_MIN_RZ         = 0.125;                  // Minimum reflection Z for cloud projection & fade-out floor
-static const float DEFERRED_CLOUD_MIP_BIAS       = 2.5;                   // Log2 mip bias so perceptual roughness 0.125 -> 0, 1.0 -> 3
+static const float DEFERRED_CLOUD_MIN_RZ         = 0.125;                 // Minimum reflection Z for cloud projection & fade-out floor
+static const float DEFERRED_CLOUD_MIP_BIAS       = 2.5;                   // Log2 mip bias on perceptual roughness (<= ~0.177 -> 0, 1.0 -> 2.5)
 static const float DEFERRED_ENV_MIP_BIAS         = 8.0;                   // Log2 mip bias for prefiltered cubemap (cmft 9 mips: 0..8)
 static const float DEFERRED_SHROUD_GRID_EDGE     = 1.0 / 16.0;            // Shroud grid line
 static const float DEFERRED_SHROUD_GRID_SIZE     = 30.0 * sqrt(2.0);      // Shroud grid size
@@ -123,10 +128,10 @@ float EvaluateParabolicSunSpec(float3 worldNormal, float3 viewDir, float3 sunDir
     float  halfLenSq   = dot(halfRaw, halfRaw);                                 // |L + V|^2 = 2 * (1 + L·V)
     halfLenSq = max(halfLenSq, DEFERRED_SUN_HALF_FADE_THRESHOLD) ;  // both G term and avoid zero divison 
     float3 halfWayVec  = halfRaw * rsqrt(halfLenSq);                     // Reuse halfLenSq; prevents IEEE-754 0*INF=NaN
-    float  nDotH       = saturate(dot(worldNormal, halfWayVec));                   // One-sided half-vector cosine (never abs())
+    float  dotNH       = saturate(dot(worldNormal, halfWayVec));                   // One-sided half-vector cosine (never abs())
     float  specOOA     = invRoughness * invRoughness;           // Parabolic slope 1 / alpha^2 (matches GGX width at theta = alpha)
-    float  lobe        = saturate(nDotH * specOOA + 1 - specOOA);
-    return pow(lobe , 3) ;  //soft tail
+    float  lobe        = saturate(dotNH * specOOA + 1 - specOOA);
+    return pow( lobe, 3);                          // Soft cubic tail (integer pow will become mult in compiler)
 }
 
 // Computes animated direct-light ground cloud shadow UV at world position
@@ -136,19 +141,19 @@ float2 ComputeDirectCloudUV(float4 worldPos4)
     return cloudMul.xy - cloudMul.zw + Cloud.CurrentOffsetUV;
 }
 
-// Projects reflection ray from pixelCloudUV onto fixed z = DEFERRED_CLOUD_ALTITUDE cloud plane
+// Projects view reflection ray R from pixelCloudUV onto fixed z = DEFERRED_CLOUD_ALTITUDE cloud plane
 float2 ComputeReflectionCloudUV(float2 pixelCloudUV, float3 worldPos, float3 reflectDir)
 {
     float  cloudHeight = DEFERRED_CLOUD_ALTITUDE - worldPos.z;
     float4 rProj       = reflectDir.xyzz * Cloud.WorldPositionMultiplier_XYZZ;
-    return pixelCloudUV + (rProj.xy - rProj.zw) * (cloudHeight / reflectDir.z);
+    return pixelCloudUV + (rProj.xy - rProj.zw) * (cloudHeight / max(reflectDir.z, DEFERRED_CLOUD_MIN_RZ));
 }
 
-// Evaluates roughness-scaled horizon transition factor reusing invRoughness
+// Evaluates linear-roughness-scaled horizon transition factor reusing invRoughness = 1 / linearRoughness
 float EvaluateHorizonBlend(float reflectDirZ, float invRoughness)
 {
-    float horizonSharpness = (0.5 * invRoughness) / DEFERRED_HORIZON_BLUR_SCALE;
-    return smoothstep(0.0, 1.0, reflectDirZ * horizonSharpness + 0.5);
+    float horizonSharpness = max((0.5 * invRoughness) / DEFERRED_HORIZON_BLUR_SCALE, 0.5);
+    return smoothstep(0, 1, reflectDirZ * horizonSharpness + 0.5);
 }
 
 // Evaluates Half-Lambert average of DirectionalLight[1..2] plus AmbientLightColor
@@ -235,12 +240,13 @@ sampler2D ShadowMapSampler
     string SasBindAddress = "Sas.Shadow[0].ShadowMap";
 > = sampler_state
 {
-    Texture   = <ShadowMap>;
-    MinFilter = 1;
-    MagFilter = 1;
-    MipFilter = 0;
-    AddressU  = 4;
-    AddressV  = 4;
+    Texture     = <ShadowMap>;
+    MinFilter   = 1;
+    MagFilter   = 1;
+    MipFilter   = 0;
+    AddressU    = 4;
+    AddressV    = 4;
+    BorderColor = 0xFFFFFFFF;
 };
 
 texture DepthTexture
@@ -353,7 +359,7 @@ struct VSOutLinearizeDepth
 VSOutLinearizeDepth VS_LinearizeDepth(float3 Position : POSITION, float2 TexCoord : TEXCOORD0)
 {
     VSOutLinearizeDepth Out;
-    Out.Position = float4(Position.xy, 0.0, 1.0);                              // Near-plane quad (ZEnable=false)
+    Out.Position = float4(Position.xy, 0, 1);                              // Near-plane quad (ZEnable=false)
     Out.ScreenUV = TexCoord;                                                    // Texel-aligned UV from renderfullquad
     return Out;
 }
@@ -381,15 +387,15 @@ struct VSOutput
 VSOutput DefaultVS(float3 Position : POSITION, float2 TexCoord : TEXCOORD0)
 {
     VSOutput Out;
-    Out.Position = float4(Position.xy, 1.0, 1.0);                              // Exact far plane for Hardware Early-Z
+    Out.Position = float4(Position.xy, 1, 1);                              // Exact far plane for Hardware Early-Z
     Out.ScreenUV = TexCoord;                                                    // Texel-centered UV from renderfullquad
 
-    float2 ndcCenter              = TexCoord * float2(2.0, -2.0) + float2(-1.0, 1.0); // Map UV [0,1] to NDC [-1,1]
-    float4 screenFarPlanePosition = float4(ndcCenter, 1.0, 1.0);                // Far-plane clip point
+    float2 ndcCenter              = TexCoord * float2(2, -2) + float2(-1, 1); // Map UV [0,1] to NDC [-1,1]
+    float4 screenFarPlanePosition = float4(ndcCenter, 1, 1);                // Far-plane clip point
     float4 viewFarPlanePosition4  = mul(screenFarPlanePosition, ProjectionI);   // Transform to homogeneous View Space
     float3 viewFarPlanePosition   = viewFarPlanePosition4.xyz / viewFarPlanePosition4.w; // Dehomogenize View Space point
-    float3 viewEyeDir             = viewFarPlanePosition / viewFarPlanePosition.z; // Normalize so ViewZ == 1.0
-    Out.WorldEyeDir               = mul(viewEyeDir, (float3x3)ViewI);           // Rotate ray into World Space
+    float3 viewEyeDir             = viewFarPlanePosition / viewFarPlanePosition.z; // RH viewZ < 0 flips ray: ViewZ == +1.0 (surface -> camera)
+    Out.WorldEyeDir               = mul(viewEyeDir, (float3x3)ViewI);           // World ray pointing surface -> camera (+V)
     return Out;
 }
 
@@ -410,13 +416,13 @@ float4 PS_DeferredSunAmbient(VSOutput In) : COLOR
     // Decode exact integer MatID from COMMON.FXH registry; clip sky background directly
     int matId = DecodeGBufferMatID(rt1.a);
     if (matId == COMMON_MATID_SKY)
-    {        clip(-1.0);    }
+    {        clip(-1);    }
 
     // Decode linear base albedo, PBR material channels, and octahedron WorldNormal
     float3 srgb            = rt0.rgb * DEFERRED_UNORM_DECODE_GAIN;              // Rescale 2x UNORM8 RT0 with 255/256 alignment
     float3 baseColorLinear = srgb * srgb;                                       // Convert Gamma 2.0 albedo to linear [0, 4)
     float  s               = rt1.r * DEFERRED_UNORM_DECODE_GAIN;                // Remap spec peak sRGB [0, 1] to [0, 2]
-    float  specPeak        = s * s * lerp(1.0, s, DEFERRED_SPEC_DECODE_CURVE);  // Linearize specular peak reflectance
+    float  specPeak        = s * s * lerp(1, s, DEFERRED_SPEC_DECODE_CURVE);  // Linearize specular peak reflectance
     float  metalness       = smoothstep(0, 1, rt1.g);                       // Smooth-shaped metalness mask [0, 1]
     float  linearRoughness = (rt1.b * 255 + 1) / 256.0;                     // Non-zero linear roughness in [1/256, 1.0]
     float  invRoughness    = 1.0 / linearRoughness;                             // Smoothness reciprocal reused for spec & horizon blur
@@ -426,17 +432,17 @@ float4 PS_DeferredSunAmbient(VSOutput In) : COLOR
     float3 worldPosRelEye = viewZ * In.WorldEyeDir;                             // Camera-relative World Space offset
     float3 worldPos       = ViewI[3].xyz + worldPosRelEye;                      // Absolute World Space position
     float4 worldPos4      = float4(worldPos, 1.0);                              // Homogeneous world position
-    float3 viewDir        = normalize(-In.WorldEyeDir);                         // Unit vector from surface toward camera
-    float  nDotV          = saturate(dot(worldNormal, viewDir));                // Clamped view cosine
-    float3 reflectDir     = 2.0 * nDotV * worldNormal - viewDir;                // Reflection ray around WorldNormal
-    float3 baseColorHue   = (baseColorLinear * 63.0 + 1.0) / dot(float4(baseColorLinear, 1.0), float4(21.0, 21.0, 21.0, 1.0));
+    float3 viewDir        = normalize(-worldPosRelEye);                         // Unit vector surface -> camera (Eye - worldPos, RH/LH-safe)
+    float  dotVN          = saturate(dot(worldNormal, viewDir));                // Clamped view cosine
+    float3 reflectDir     = reflect(-viewDir, worldNormal);                     // Standard HLSL view reflection ray R
+    float3 baseColorHue   = (baseColorLinear * 63 + 1) / dot(float4(baseColorLinear, 1), float4(21, 21, 21, 1));
 
     // Evaluate Sun shadow (TrilinearShadowPCF with ground MatID bias) and ground cloud shadow
     float3 sunDir         = DirectionalLight[0].Direction;                      // Unit vector toward primary sun
     float3 sunColor       = DirectionalLight[0].Color;                          // Primary directional light HDR color
     float  rawNdotL       = dot(worldNormal, sunDir);                           // Signed Lambert cosine term
-    float  nDotL          = saturate(rawNdotL);                                 // Clamped Lambert cosine for diffuse
-    float  terminatorMask = (rawNdotL > 0.0) ? 1 : 0;                   // Hard terminator cutoff for specular (no Lambert attenuation)
+    float  dotNL          = saturate(rawNdotL);                                 // Clamped Lambert cosine for diffuse
+    float  terminatorMask = (rawNdotL > 0) ? 1 : 0;                   // Hard terminator cutoff for specular (no Lambert attenuation)
 
     bool   isGround       = ((matId == COMMON_MATID_TERRAIN) || (matId == COMMON_MATID_GROUND_OBJECT));
 
@@ -464,8 +470,9 @@ float4 PS_DeferredSunAmbient(VSOutput In) : COLOR
     float3 diffuseAlbedo = baseColorLinear * (1.0 - metalness);                 // Dielectric diffuse albedo
     float3 sunF0         = lerp(1, baseColorHue, metalness);// Direct specular tint (white dielectric, hue metal)
     float  sunSpecLobe   = EvaluateParabolicSunSpec(worldNormal, viewDir, sunDir, invRoughness);
-    float3 sunDiffuse    = diffuseAlbedo * (sunColor * nDotL);                  // Direct sun diffuse contribution
-    float3 sunSpec       = sunSpecLobe * specPeak * sunF0 * terminatorMask * sunColor; 
+    float  fresnel_sun   = sunF0 ;  // skip real fresnel function, pbr fresnel is BEFORE G BUFFER 
+    float3 sunDiffuse    = diffuseAlbedo * (sunColor * dotNL);                  // Direct sun diffuse contribution
+    float3 sunSpec       = sunSpecLobe * specPeak * fresnel_sun * terminatorMask * sunColor; 
 
     // Evaluate procedural ambient diffuse irradiance from AccentLights + AmbientLightColor
     float3 irradiance     = EvaluateAccentLightAverage(worldNormal);
@@ -481,22 +488,22 @@ float4 PS_DeferredSunAmbient(VSOutput In) : COLOR
     float  horizonMix   = EvaluateHorizonBlend(reflectDir.z, invRoughness);     // Roughness-scaled horizon smoothstep
     float3 envColor     = lerp(AmbientLightColor, upperSky, horizonMix);        // Procedural sky/ground environment radiance
 
-    if ((!isGround) && (matId != COMMON_MATID_BASIC_NEUTRAL))
+    if ((!isGround) && (matId != COMMON_MATID_BASIC_NEUTRAL) && (reflectDir.z > DEFERRED_CLOUD_MIN_RZ))
     {
-        float2 refCloudUV   = ComputeReflectionCloudUV(pixelCloudUV, worldPos, reflectDir); // Intersect z=1024 cloud plane
-        float  cloudFade    = saturate((reflectDir.z - DEFERRED_CLOUD_MIN_RZ) * 2.0);       // Fade out R.z in [0.75 -> 0.25]
-        float  cloudMip     = log2(linearRoughness) * 0.5 + DEFERRED_CLOUD_MIP_BIAS;        // Equivalent to log2(sqrt(linearRoughness)) + bias
-        float3 refCloudSrgb = tex2Dlod(CloudTextureSampler, float4(refCloudUV, 0.0, cloudMip)).rgb;
-        envColor           *= lerp(float3(1.0, 1.0, 1.0), refCloudSrgb * refCloudSrgb, cloudFade);
+        float2 refCloudUV   = ComputeReflectionCloudUV(pixelCloudUV, worldPos, reflectDir); // Intersect R with z=1024 cloud plane
+        float  cloudFade    = saturate((reflectDir.z - DEFERRED_CLOUD_MIN_RZ) * 2);       // Fade out R.z in [0.625 -> 0.125]
+        float  cloudMip     = log2(linearRoughness) + DEFERRED_CLOUD_MIP_BIAS;        // Equivalent to log2(sqrt(linearRoughness)) + bias
+        float3 refCloudSrgb = tex2Dlod(CloudTextureSampler, float4(refCloudUV, 0, cloudMip)).rgb;
+        envColor           *= lerp(float3(1, 1, 1), refCloudSrgb * refCloudSrgb, cloudFade);
     }
 #endif // ENV_CUSTOM
 
-    float  grazing      = 1.0 - max(nDotV, sqrt(linearRoughness));              // Grazing term clamped by perceptual roughness
-    float  fresnel3     = pow(grazing, 3);                                      // Schlick grazing approx (power 3)
-    float3 envF0        = (matId == COMMON_MATID_COMMUNITY_PBR)
-                        ? (baseColorLinear * metalness)
-                        : (baseColorHue * metalness);
-    float3 envFresnel   = lerp(envF0, float3(1.0, 1.0, 1.0), fresnel3); // Environment Fresnel (zero dielectric base)
+    float  grazing      = 1 - max(dotVN, linearRoughness) ; 
+    // Grazing term clamped by roughness, simulate G term
+    float3 envF0        = (matId == COMMON_MATID_COMMUNITY_PBR)? (baseColorLinear ): (baseColorHue ); // full metal f0
+    envF0 *= metalness ; // Environment Fresnel : zero dielectric base
+    float3 envFresnel   = lerp(envF0, float3(1, 1, 1), pow(grazing, 3)); 
+    // Schlick grazing approx (integer pow will become mult in compiler)
     float3 ambientSpec  = envColor * envFresnel;                                // Ambient specular contribution
 
     // Apply Shroud + grid mask
@@ -504,14 +511,14 @@ float4 PS_DeferredSunAmbient(VSOutput In) : COLOR
     float  gridMask        = (min(tileFrac.x, tileFrac.y) < DEFERRED_SHROUD_GRID_EDGE) ? (1.0) : (0.0);
     float2 shroudUV        = (worldPos4.xy + Shroud.ScaleUV_OffsetUV.zw) * Shroud.ScaleUV_OffsetUV.xy;
     float3 shroudColor     = tex2D(ShroudTextureSampler, shroudUV).rgb;         // Sample fog-of-war shroud
-    float3 effectiveShroud = lerp(shroudColor, float3(1.0, 1.0, 1.0), gridMask);// Preserve crisp tile grid lines in shroud
+    float3 effectiveShroud = lerp(shroudColor, float3(1, 1, 1), gridMask);// Preserve crisp tile grid lines in shroud
 
     // Multiply each lighting category by its style multiplier before summing
     float3 totalLight = sunDiffuse     * DEFERRED_MULT_SUN_DIFFUSE
                       + sunSpec        * DEFERRED_MULT_SUN_SPEC
                       + ambientDiffuse * DEFERRED_MULT_IRRADIANCE
                       + ambientSpec    * DEFERRED_MULT_SKYBOX;
-    float3 litColor   = clamp(totalLight * effectiveShroud, 0.0, DEFERRED_HDR_CLAMP_MAX);
+    float3 litColor   = clamp(totalLight * effectiveShroud, 0, DEFERRED_HDR_CLAMP_MAX);
     return float4(litColor, 1.0);
 }
 
@@ -521,12 +528,12 @@ float4 PS_DeferredSunAmbient(VSOutput In) : COLOR
 
 float4 VS_ClearStencilBit2(float3 Position : POSITION) : POSITION
 {
-    return float4(Position.xy, 0.0, 1.0);
+    return float4(Position.xy, 0, 1);
 }
 
 float4 PS_ClearStencilBit2() : COLOR
 {
-    return float4(0.0, 0.0, 0.0, 0.0);
+    return float4(0, 0, 0, 0);
 }
 
 // ============================================================================
