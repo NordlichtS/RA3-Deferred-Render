@@ -19,8 +19,13 @@ Ocean.FX — Zero-Refraction Additive Water (vs_3_0 / ps_3_0)
     DisplacementTexture fetches in PS_ULTRAHIGH.
   * Added OCEAN_SUN_HALF_FADE_THRESHOLD = 1.0 / 64.0 soft grazing fade on |L + V|^2
     and zero-NaN rsqrt normalization for sunHalfway.
+  * Fixed near-camera 3D wave distortion & upward float: symmetric clamp on
+    rawWaveDisp, separated XY (similar-triangle view-space depth + World mesh-span
+    density) vs Z (dynamic EyePosition.z - baseWaterZ altitude + mesh density +
+    near-plane fade) attenuation, removed pre-displacement isOutOfRange -1024 sink
+    in favor of flattened hardware clipping, and used NaN-safe viewDir normalize.
 - Planned:
-  * Long-term: fix severe near-camera 3D wave vertex displacement distortion.
+  * Pending in-game verification: near-camera ocean displacement & shore alignment.
   * Long-term: evaluate reusing idle 16-bit Alpha channel of WaterReflectionTexture.
 - Caveats:
   * Shared source included by OceanNoVertexTexture.FX (#define DONT_DO_DYNAMIC_DISPLACEMENT);
@@ -67,8 +72,12 @@ static const float OCEAN_SHADOW_DISTORT_SCALE = 1.0 / 128.0;      // vanilla: 0.
 // Group B: Rewrite-Added Constants (not present in vanilla Ocean.fx)
 // ============================================================================
 
-static const float OCEAN_DISP_DEPTH_REF       = 200.0;            // View-space depth reference for similar-triangle wave scaling
-static const float OCEAN_OUT_OF_RANGE_Z       = -1024.0;          // Safe sink Z for pre-transform out-of-NDC vertices
+static const float OCEAN_DISP_NEAR_MARGIN     = 32.0;             // View-space depth deadzone (> camera near plane) where wave offset is 0
+static const float OCEAN_DISP_DEPTH_REF       = 256.0;            // View-space depth span for similar-triangle XY horizontal wave scaling
+static const float OCEAN_DISP_Z_NEAR_FADE     = 64.0;             // View-space depth span beyond near margin for smooth Z near-plane fade
+static const float OCEAN_MESH_SPAN_REF        = 512.0;            // Minimum World XY span for full displacement (compensates dense mesh & 21-texel blur shrinkage)
+static const float OCEAN_EYE_HEIGHT_MIN       = 32.0;             // Camera height above base water plane below which vertical Z waves are fully flattened
+static const float OCEAN_EYE_HEIGHT_REF       = 192.0;            // Camera height above base water plane at which vertical Z waves reach full amplitude
 static const float OCEAN_REFL_DIST_K          = 0.5;              // Reflection ray reprojection length scale (must <1)
 static const float OCEAN_REFL_RZ_FADE         = 1.0;              // Linear R.z fade band [0, 1] (can be 0.5)
 static const float OCEAN_REFL_HALF_TEXEL      = 1.0 / 1024.0;     // D3D9 0.5-texel center offset for 512x512 WaterReflectionTexture
@@ -78,7 +87,7 @@ static const float OCEAN_SHADOW_START_BIAS    = 0.5;              // PCF shadow 
 static const float OCEAN_SUN_FRESNEL_F0       = 0.125;             // Sun specular Fresnel F0
 static const int   OCEAN_SUN_FRESNEL_POW      = 3;                // Sun specular Fresnel exponent on dotVH
 static const float OCEAN_SPEC_INNER_OOA       = 32 ;              // Sharp sun specular core cutoff !!! N.H microfacet
-static const float OCEAN_SPEC_INNER_GAIN      = 1.25;             // Sharp parabolic sun specular core peak intensity
+static const float OCEAN_SPEC_INNER_GAIN      = 1.5;             // Sharp parabolic sun specular core peak intensity
 static const int   OCEAN_SPEC_OUTER_POW       = 8;                // Wide sun specular trail exponent on saturate(R·L)
 static const float OCEAN_SPEC_OUTER_GAIN      = 0.25;             // Wide sun specular trail peak intensity
 static const float OCEAN_SUN_HALF_FADE_THRESHOLD = 1.0 / 64.0;      // Soft grazing fade threshold on |L + V|^2 (theta_LV > ~172.8 deg)
@@ -109,20 +118,20 @@ float DisplacementTextureSize
 > = 1024.0;
 
 // --- Active Editable Parameters (consumed in VS_HIGH) ---
-float FoamHeight            < string UIName = "Foam Mask Height";        string UIWidget = "Slider"; float UIMax = 25;  float UIMin = -25; float UIStep = 0.1;   > = 0.0;
-float FoamBlend             < string UIName = "Foam Mask Blend";         string UIWidget = "Slider"; float UIMax = 25;  float UIMin = 0.1; float UIStep = 0.1;   > = 1.0;
-float Foam1Scalar           < string UIName = "Foam 1 Scale";            string UIWidget = "Slider"; float UIMax = 50;  float UIMin = 0;   float UIStep = 0.01;  > = 1.0;
-float Foam2Scalar           < string UIName = "Foam 2 Scale";            string UIWidget = "Slider"; float UIMax = 50;  float UIMin = 0;   float UIStep = 0.01;  > = 1.0;
-float FoamSpeed             < string UIName = "Foam Speed";              string UIWidget = "Slider"; float UIMax = 50;  float UIMin = -50; float UIStep = 0.01;  > = 1.0;
-float OctaveSpeed           < string UIName = "Octave Speed";            string UIWidget = "Slider"; float UIMax = 50;  float UIMin = 0;   float UIStep = 0.01;  > = 1.0;
-float OctaveDivergenceSpeed < string UIName = "Octave Divergence Speed"; string UIWidget = "Slider"; float UIMax = 10;  float UIMin = 0;   float UIStep = 0.001; > = 0.0;
+float FoamHeight            < string UIName = "FoamHeight";        string UIWidget = "Slider"; float UIMax = 25;  float UIMin = -25; float UIStep = 0.1;   > = 0.0;
+float FoamBlend             < string UIName = "FoamBlend";         string UIWidget = "Slider"; float UIMax = 25;  float UIMin = 0.1; float UIStep = 0.1;   > = 1.0;
+float Foam1Scalar           < string UIName = "Foam1Scalar";            string UIWidget = "Slider"; float UIMax = 50;  float UIMin = 0;   float UIStep = 0.01;  > = 1.0;
+float Foam2Scalar           < string UIName = "Foam2Scalar";            string UIWidget = "Slider"; float UIMax = 50;  float UIMin = 0;   float UIStep = 0.01;  > = 1.0;
+float FoamSpeed             < string UIName = "FoamSpeed";              string UIWidget = "Slider"; float UIMax = 50;  float UIMin = -50; float UIStep = 0.01;  > = 1.0;
+float OctaveSpeed           < string UIName = "OctaveSpeed";            string UIWidget = "Slider"; float UIMax = 50;  float UIMin = 0;   float UIStep = 0.01;  > = 1.0;
+float OctaveDivergenceSpeed < string UIName = "OctaveDivergenceSpeed"; string UIWidget = "Slider"; float UIMax = 10;  float UIMin = 0;   float UIStep = 0.001; > = 0.0;
 
 // --- Vanilla-Bypassed / Unused Editable Parameters (kept for W3X binding compatibility) ---
-float4 MaterialColorDiffuse < string UIName = "Diffuse Material Color";  string UIWidget = "Color"; > = float4(1, 1, 1, 0);       // Unused in PS_ULTRAHIGH
-float OctaveScalar          < string UIName = "Octave Scale";            string UIWidget = "Slider"; float UIMax = 50;  float UIMin = 0;   float UIStep = 0.01;  > = 1.0;  // Overwritten by 0.0025 in vanilla VS_HIGH/VS_MEDIUM
-float OctaveDivergenceAngle < string UIName = "Octave Divergence Angle"; string UIWidget = "Slider"; float UIMax = 180; float UIMin = 0;   float UIStep = 0.5;   > = 55.0; // Overwritten by 55.0 in vanilla VS_HIGH/VS_MEDIUM
-float WaveAmplitude         < string UIName = "Wave Amplitude";          string UIWidget = "Slider"; float UIMax = 3;   float UIMin = 0;   float UIStep = 0.1;   > = 3.0;  // Unused dead parameter in vanilla Ocean.fx
-float WaveFrequency         < string UIName = "Wave frequency";          string UIWidget = "Slider"; float UIMax = 6;   float UIMin = 0;   float UIStep = 0.01;  > = 0.2;  // Unused dead parameter in vanilla Ocean.fx
+float4 MaterialColorDiffuse < string UIName = "MaterialColorDiffuse";  string UIWidget = "Color"; > = float4(1, 1, 1, 0);       // Unused in PS_ULTRAHIGH
+float OctaveScalar          < string UIName = "OctaveScalar";            string UIWidget = "Slider"; float UIMax = 50;  float UIMin = 0;   float UIStep = 0.01;  > = 1.0;  // Overwritten by 0.0025 in vanilla VS_HIGH/VS_MEDIUM
+float OctaveDivergenceAngle < string UIName = "OctaveDivergenceAngle"; string UIWidget = "Slider"; float UIMax = 180; float UIMin = 0;   float UIStep = 0.5;   > = 55.0; // Overwritten by 55.0 in vanilla VS_HIGH/VS_MEDIUM
+float WaveAmplitude         < string UIName = "WaveAmplitude";          string UIWidget = "Slider"; float UIMax = 3;   float UIMin = 0;   float UIStep = 0.1;   > = 3.0;  // Unused dead parameter in vanilla Ocean.fx
+float WaveFrequency         < string UIName = "WaveFrequency";          string UIWidget = "Slider"; float UIMax = 6;   float UIMin = 0;   float UIStep = 0.01;  > = 0.2;  // Unused dead parameter in vanilla Ocean.fx
 
 #define NWAVES 3
 struct WaveSetup
@@ -189,10 +198,10 @@ sampler2D WaterReflectionTextureSampler
     AddressV  = 3;
 };
 
-texture Foam < string UIName = "FoamMap"; >;
+texture Foam < string UIName = "Foam(FoamMap)"; >;
 sampler2D FoamSampler 
 <   string Texture = "Foam"; 
-    string UIName = "FoamMap"; > = sampler_state
+    string UIName = "FoamSampler(FoamMap)"; > = sampler_state
 {
     Texture   = <Foam>;
     MinFilter = 2;
@@ -235,24 +244,39 @@ struct VSOutputHigh
 VSOutputHigh VS_HIGH(float2 PositionXY : POSITION)
 {
     VSOutputHigh Out;
-    float3 worldPosition = mul(float4(PositionXY, 0.0, 1.0), World).xyz;
+    float3 baseWorldPos  = mul(float4(PositionXY, 0.0, 1.0), World).xyz;
+    float  baseWaterZ    = baseWorldPos.z;
+    float3 worldPosition = baseWorldPos;
 
-    // Pre-transform base water plane vertex: detect out-of-NDC range & compute view-space depth wave scale
-    float4 preClipPos     = mul(float4(worldPosition, 1.0), ViewProjection);
-    bool   isOutOfRange   = (preClipPos.w <= 0.0) || (preClipPos.z < 0.0) || (preClipPos.z > preClipPos.w);
-    // float legalVertexNDCZ = preClipPos.z / preClipPos.w ;
-    // bool   isOutOfRange   =(legalVertexNDCZ <= 0) || (legalVertexNDCZ >= 1)   ;
-    float  waveDepthScale = saturate(preClipPos.w / OCEAN_DISP_DEPTH_REF);
+    // Evaluate World XY basis spans per-vertex (anti-preshader-hoist) to track mesh & DisplacementTexture world density
+    float  spanStep         = PositionXY.x * 0.0001 + 1.0;
+    float2 meshVecX         = (mul(float4(PositionXY + float2(spanStep, 0.0), 0.0, 1.0), World).xy - baseWorldPos.xy) / spanStep;
+    float2 meshVecY         = (mul(float4(PositionXY + float2(0.0, spanStep), 0.0, 1.0), World).xy - baseWorldPos.xy) / spanStep;
+    float  meshSpan         = min(length(meshVecX), length(meshVecY));
+    float  meshDensityScale = saturate(meshSpan / OCEAN_MESH_SPAN_REF);
+
+    // Pre-transform base water plane vertex for similar-triangle view-space depth scaling
+    float4 preClipPos     = mul(float4(baseWorldPos, 1.0), ViewProjection);
+    float  depthPastNear  = preClipPos.w - OCEAN_DISP_NEAR_MARGIN;
+    float  xyDepthScale   = saturate(depthPastNear / OCEAN_DISP_DEPTH_REF);
+    float  xyScale        = xyDepthScale * meshDensityScale;
+
+    // Flatten vertical Z waves by camera height above dynamic water plane + mesh density + near-plane fade
+    // (eyeAboveWater uses per-vertex baseWaterZ so fxc never hoists skip-list EyePosition into preshader)
+    float  eyeAboveWater  = EyePosition.z - baseWaterZ;
+    float  zHeightScale   = saturate((eyeAboveWater - OCEAN_EYE_HEIGHT_MIN) / (OCEAN_EYE_HEIGHT_REF - OCEAN_EYE_HEIGHT_MIN));
+    float  zNearFade      = saturate(depthPastNear / OCEAN_DISP_Z_NEAR_FADE);
+    float  zScale         = zHeightScale * meshDensityScale * zNearFade;
 
     float foam1Scale  = Foam1Scalar * OCEAN_FOAM1_UV_SCALE;
     float foam2Scale  = Foam2Scalar * OCEAN_FOAM2_UV_SCALE;
     float foamAnim    = FoamSpeed * Time * OCEAN_FOAM_ANIM_SPEED;
-    float2 foamUV1    = worldPosition.xy * foam1Scale + float2( foamAnim, 0.0);
-    float2 foamUV2    = worldPosition.xy * foam2Scale + float2(-foamAnim, 0.0);
+    float2 foamUV1    = baseWorldPos.xy * foam1Scale + float2( foamAnim, 0.0);
+    float2 foamUV2    = baseWorldPos.xy * foam2Scale + float2(-foamAnim, 0.0);
 
     float  octScale   = OCEAN_NORMAL_UV_SCALE;
     float  octAnim    = OctaveSpeed * Time * OCEAN_NORMAL_ANIM_SPEED;
-    float2 octBaseUV  = worldPosition.xy * octScale;
+    float2 octBaseUV  = baseWorldPos.xy * octScale;
     float  sinA       = 0.0;
     float  cosA       = 0.0;
     sincos(OCEAN_NORMAL_DIV_ANGLE_RAD, sinA, cosA);
@@ -271,15 +295,16 @@ VSOutputHigh VS_HIGH(float2 PositionXY : POSITION)
     float  heightY      = tex2Dlod(DisplacementTextureSampler, float4(dispUV + float2(0.0, invDispSize), 0.0, 0.0)).z;
     float2 waveNormalXY = float2(heightX - heightCenter, heightY - heightCenter) * OCEAN_WAVE_NORMAL_SCALE;
 
-    float3 waveDisp     = min(rawWaveDisp, OCEAN_DISP_CLAMP_MAX);
+    float3 waveDisp     = clamp(rawWaveDisp, -OCEAN_DISP_CLAMP_MAX, OCEAN_DISP_CLAMP_MAX);
     waveDisp.x         *= -1.0;
-    worldPosition      += waveDisp * (OCEAN_DISP_WORLD_SCALE * waveDepthScale); //all xyz
+    worldPosition.xy   += waveDisp.xy * (OCEAN_DISP_WORLD_SCALE * xyScale);
+    worldPosition.z    += waveDisp.z  * (OCEAN_DISP_WORLD_SCALE * zScale);
 #else
     float  waveHeightWorld = 0.0;
     float2 waveSlope       = float2(0.0, 0.0);
     for (int i = 0; i < NWAVES; i++)
     {
-        float phaseArg   = dot(wave[i].direction, worldPosition.xy) * wave[i].frequency + Time * wave[i].phase;
+        float phaseArg   = dot(wave[i].direction, baseWorldPos.xy) * wave[i].frequency + Time * wave[i].phase;
         float sinVal     = 0.0;
         float cosVal     = 0.0;
         sincos(phaseArg, sinVal, cosVal);
@@ -287,15 +312,10 @@ VSOutputHigh VS_HIGH(float2 PositionXY : POSITION)
         waveHeightWorld += max(waveValue, 0.0);
         waveSlope       += wave[i].direction * (wave[i].amplitude * wave[i].frequency * cosVal);
     }
-    worldPosition.z    += waveHeightWorld * waveDepthScale; //height only
+    worldPosition.z    += waveHeightWorld * zScale; //height only
     float  heightCenter = waveHeightWorld / OCEAN_FOAM_WORLD_SCALE;
     float2 waveNormalXY = -waveSlope * (OCEAN_WAVE_NORMAL_Z * OCEAN_WAVE_NORMAL_SCALE);
 #endif
-
-    if (isOutOfRange)
-    {
-        worldPosition = float3(EyePosition.xy, OCEAN_OUT_OF_RANGE_Z);
-    }
 
     float  foamScale      = OCEAN_FOAM_WORLD_SCALE / FoamBlend;
     float  foamOffset     = (-FoamHeight / FoamBlend) - 1.0;
@@ -305,7 +325,8 @@ VSOutputHigh VS_HIGH(float2 PositionXY : POSITION)
     float4 shadowClip     = mul(float4(worldPosition, 1.0), ShadowMapWorldToShadow);
     float3 shadowUV       = shadowClip.xyz / shadowClip.w;
 
-    float3 viewDir       = normalize(EyePosition - worldPosition);
+    float3 toEye         = EyePosition - worldPosition;
+    float3 viewDir       = toEye * rsqrt(dot(toEye, toEye) + 1e-8);
     float3 sunHalfRaw    = viewDir + DirectionalLight[0].Direction;
     float3 sunHalfway    = sunHalfRaw * rsqrt(dot(sunHalfRaw, sunHalfRaw) + 1e-8);
     float  oneMinusVdotH = 1.0 - saturate(dot(viewDir, sunHalfway));
@@ -374,12 +395,12 @@ float4 PS_ULTRAHIGH(VSOutputHigh In, uniform bool hasShadow) : COLOR
     // float  specOuter  = pow(saturate(specDist), OCEAN_SPEC_OUTER_POW);
     float  sunSpec     = pow(specInner , 4); //LONGER TAIL ON NH
     // (specInner * OCEAN_SPEC_INNER_GAIN + specOuter * OCEAN_SPEC_OUTER_GAIN) ;
-    float3 envColor   = DirectionalLight[0].Color * sunSpec * sunFresnel * shadowVis;
+    float3 sunlightSpec   = DirectionalLight[0].Color * OCEAN_SPEC_INNER_GAIN * sunSpec * sunFresnel * shadowVis;
 
     foamSamp         *= foamSamp;
     foamSamp         *= In.ShadowUV_FoamGain.w * DirectionalLight[0].Color;
 
-    float3 surfaceAdditive = (reflColor * reflFresnel) + foamSamp + envColor;
+    float3 surfaceAdditive = (reflColor * reflFresnel) + foamSamp + sunlightSpec;
     return float4(surfaceAdditive, 1.0);
 }
 

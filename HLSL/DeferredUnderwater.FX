@@ -10,6 +10,8 @@ DeferredUnderwater.FX — Dual-Pass Linear DepthLUT Tint + Caustics (SM 3.0)
     (ZEnable=true, ZFunc=LESSEQUAL) and unified all-4-corners near-plane fallback.
   * Used VPOS + PlaneRayAndViewZ (float4(t*eyeDir, t)) to eliminate 1/w UV warping.
   * Removed [0.25, 0.75] center-box debug clip and GBUFFER_PREVIEW_CENTER_* constants.
+  * Switched CausticsPS from ddx/ddy flat normal reconstruction to Deferred.GBuffer2
+    Octahedron WorldNormal, eliminating 2x2 quad-edge aliasing along submerged silhouettes.
 - Planned:
   * Retire WW3D.DepthTexture dependency on updateDepthMap after LinearizeDepth takeover.
 - Caveats:
@@ -45,10 +47,10 @@ static const float UNDERWATER_EYE_MIN_Z_OFFSET = 0.5;                    // Fall
 static const float UNDERWATER_MIN_RAY_SLOPE_Z  = 1.0 / 32.0;             // Fallback when corner ray slope is shallow or upward
 static const float UNDERWATER_MAX_RAY_DIST     = 16384.0;                // Fallback when water intersection distance is too far
 static const float UNDERWATER_CLIP_GUARD       = 1.05;                   // Slight clip-space guard for corner projection test
-static const float UNDERWATER_CAUSTICS_SCALE   = 0.004;                  // World-space caustics UV tiling
-static const float UNDERWATER_CAUSTICS_SPEED   = 0.12;                   // Animated caustics scroll speed
-static const float UNDERWATER_CAUSTICS_ANGLE   = 66.0 * 0.017453;        // 66-degree caustics divergence angle (rad)
-static const float UNDERWATER_CAUSTICS_DIST    = 0.3;                    // Caustics normal distortion strength
+static const float UNDERWATER_CAUSTICS_SCALE   = 1.0 / 256.0;                  // World-space caustics UV tiling
+static const float UNDERWATER_CAUSTICS_SPEED   = 0.125;                   // Animated caustics scroll speed
+static const float UNDERWATER_CAUSTICS_ANGLE   = radians(60.0);        // 66-degree caustics divergence angle (rad)
+static const float UNDERWATER_CAUSTICS_DIST    = 0.25;                    // Caustics normal distortion strength
 static const float UNDERWATER_CAUSTICS_GAIN    = 5.0;                    // Caustics HDR brightness gain before Gamma 2.0
 
 // ============================================================================
@@ -115,6 +117,26 @@ sampler2D CausticSampler
     AddressV  = 1;
 };
 
+texture GBuffer2
+<
+    string UIWidget = "None";
+    string SasBindAddress = "Deferred.GBuffer2";
+>;
+sampler2D GBuffer2Sampler
+<
+    string Texture = "GBuffer2";
+    string UIWidget = "None";
+    string SasBindAddress = "Deferred.GBuffer2";
+> = sampler_state
+{
+    Texture   = <GBuffer2>;
+    MinFilter = 1;
+    MagFilter = 1;
+    MipFilter = 0;
+    AddressU  = 3;
+    AddressV  = 3;
+};
+
 // ============================================================================
 // Vertex Shader (renderfullquad water-plane projection Early-Z + unified fallback, vs_3_0)
 // ============================================================================
@@ -168,6 +190,18 @@ float4 SampleLinearDepthLut(float3 worldPosition)
     return tex2Dlod(DepthLutSampler, float4(depthLutTexCoord, depthLutTexCoord, 0.0, 0.0));
 }
 
+// Decodes 2D signed [-1, 1] Octahedron coordinates back to a unit world-space normal
+float3 DecodeOctahedronNormal(float2 encoded)
+{
+    float3 octNormal = float3(encoded.x, encoded.y, 1.0 - abs(encoded.x) - abs(encoded.y));
+    float  unfoldAmt = saturate(-octNormal.z);
+    octNormal.xy    += float2(
+        (octNormal.x >= 0.0) ? (-unfoldAmt) : (unfoldAmt),
+        (octNormal.y >= 0.0) ? (-unfoldAmt) : (unfoldAmt)
+    );
+    return normalize(octNormal);
+}
+
 // ============================================================================
 // Pixel Shaders (ps_3_0)
 // ============================================================================
@@ -185,13 +219,11 @@ float4 CausticsPS(VSOutput In, float2 vpos : VPOS) : COLOR
 {
     float2 uv = (vpos + 0.5) / FrameBufferSize;
 
-    // Compute derivatives before any clip/branch for valid geometric flat normal
     float3 worldPosition = ComputeWorldPosition(In, uv);
-    float3 worldTangent  = ddy(worldPosition);
-    float3 worldBinormal = ddx(worldPosition);
-    float3 worldNormal   = normalize(cross(worldTangent, worldBinormal));
-
     clip(UNDERWATER_WATER_LEVEL - worldPosition.z);
+
+    float2 gbuf2Enc      = tex2Dlod(GBuffer2Sampler, float4(uv, 0.0, 0.0)).rg;
+    float3 worldNormal   = DecodeOctahedronNormal(gbuf2Enc * 2.0 - 1.0);
 
     float3 sunDir     = DirectionalLight[0].Direction;
     float2 causticUV  = (worldPosition.xy - worldPosition.z * sunDir.xy / sunDir.z) * UNDERWATER_CAUSTICS_SCALE;
@@ -220,7 +252,7 @@ float4 CausticsPS(VSOutput In, float2 vpos : VPOS) : COLOR
 
     float4 depthLut        = SampleLinearDepthLut(worldPosition);
     float  mainLightFalloff = saturate(dot(worldNormal, sunDir));
-    float3 caustics        = causticSamp * depthLut.w * lerp(DirectionalLight[0].Color, float3(1.0, 1.0, 1.0), 0.75) * mainLightFalloff;
+    float3 caustics        = causticSamp * depthLut.w * lerp(DirectionalLight[0].Color, float3(1, 1, 1), 0.75) * mainLightFalloff;
     caustics               = (caustics * UNDERWATER_CAUSTICS_GAIN) * (caustics * UNDERWATER_CAUSTICS_GAIN);
 
     return float4(caustics, 1.0);
