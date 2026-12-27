@@ -19,6 +19,11 @@ COMMON.FXH — Authoritative Fixed Register Contract & Core SAS Globals
 #ifndef COMMON_FXH
 #define COMMON_FXH
 
+// Permanent engine target macro (kept in source rather than compiler CLI flags)
+#ifndef _WW3D_
+#define _WW3D_
+#endif
+
 // ============================================================================
 // Optional Global Feature Toggles (uncomment to enable across all shaders)
 // ============================================================================
@@ -199,20 +204,20 @@ static const float3 COMMON_LUMA_WEIGHT        = float3(5, 6, 5) / 16.0; // Dyadi
 // Core pipeline routing IDs
 static const int COMMON_MATID_SKY             = 0;                  // Empty background sky (clipped in deferred passes)
 static const int COMMON_MATID_GROUND          = 1;                  // Ground baseline (closer PCF shadow start bias)
-static const int COMMON_MATID_UNLIT           = 7;                  // Unlit / additive skip ID
+static const int COMMON_MATID_UNLIT           = 255;                // Unlit direct copy-through ID (outputs RT0 linear directly, skips point lights)
 
 // Material category -> Software Stencil ID mapping
 static const int COMMON_MATID_TERRAIN         = COMMON_MATID_GROUND; // Terrain tiles (Terrain.FX)
-static const int COMMON_MATID_GROUND_OBJECT   = COMMON_MATID_GROUND; // Roads & cliffs (ObjectsRoads, ObjectsTerrain)
-static const int COMMON_MATID_BASIC_NEUTRAL   = 2;                  // Neutral BasicW3D props (BasicW3D, BasicW3DSupportHDR)
-static const int COMMON_MATID_OBJECT_NEUTRAL  = 3;                  // Neutral Objects/Buildings (Generic, NormalMapped, Lightmap)
-static const int COMMON_MATID_TREE            = 3;                  // Foliage & trees (Tree, TreeSway)
-static const int COMMON_MATID_FROZEN_NEUTRAL  = 3;                  // Neutral Frozen objects & buildings
-static const int COMMON_MATID_INFANTRY        = 4;                  // Faction Infantry (Infantry)
-static const int COMMON_MATID_FROZEN_INFANTRY = 4;                  // Frozen Infantry (InfantryFrozen)
-static const int COMMON_MATID_OBJECT_FACTION  = 5;                  // Faction Objects, Buildings, Treads, IronCurtain, Tesla, JapanBuildup
-static const int COMMON_MATID_FROZEN_FACTION  = 5;                  // Faction Frozen objects & buildings
-static const int COMMON_MATID_COMMUNITY_PBR   = 6;                  // Reserved for community PBR materials
+static const int COMMON_MATID_GROUND_OBJECT   = 2;                  // Ground-like objects (ObjectsRoads, ObjectsTerrain, ObjectsGenericLightmapReflection)
+static const int COMMON_MATID_COMMUNITY_PBR   = 3;                  // Community PBR materials (ObjectsPBR, full baseColorLinear envF0)
+static const int COMMON_MATID_BASIC_NEUTRAL   = 4;                  // Neutral BasicW3D props (BasicW3D, BasicW3DSupportHDR)
+static const int COMMON_MATID_OBJECT_NEUTRAL  = 5;                  // Neutral Objects/Buildings (Generic, NormalMapped, Lightmap)
+static const int COMMON_MATID_TREE            = 5;                  // Foliage & trees (Tree, TreeSway)
+static const int COMMON_MATID_FROZEN_NEUTRAL  = 5;                  // Neutral Frozen objects & buildings
+static const int COMMON_MATID_INFANTRY        = 6;                  // Faction Infantry (Infantry)
+static const int COMMON_MATID_FROZEN_INFANTRY = 6;                  // Frozen Infantry (InfantryFrozen)
+static const int COMMON_MATID_OBJECT_FACTION  = 7;                  // Faction Objects, Buildings, Treads, IronCurtain, Tesla, JapanBuildup
+static const int COMMON_MATID_FROZEN_FACTION  = 7;                  // Faction Frozen objects & buildings
 
 // Encodes integer MatID (0..255) into 8-bit UNORM RT1.a value
 float EncodeGBufferMatID(int matId)

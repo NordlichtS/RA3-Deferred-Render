@@ -4,7 +4,8 @@
 //   Underwater Early-Z, Local Lights, Water, Forward Tail, and PostFX passes.
 // - Completed: Added BasicW3D*/DefaultW3D* registrations & overrides,
 //   DeferredPropEmissivePass, TerrainTileRefl, Underwater DepthBuffer+renderfullquad,
-//   256+64 FP16 Bloom, LinearizeGBufferDepth, SkyboxShader (Default/WaterReflection).
+//   256+64 FP16 Bloom, LinearizeGBufferDepth, SkyShader (Default/WaterReflection),
+//   DeferredPointLightShader (StaticSort5 deferred volume & reflection orb).
 // - Planned: Tune PBR/IBL Composite and future signed-format PostFX_Distortion refactor.
 // - Caveats: Every line MUST be < 256 bytes; use // comments only (no /* */);
 //   callproc does not save state; Particle/Laser must remain un-overridden.
@@ -157,7 +158,8 @@ var texture RA3DR_GBuffer2 $WW3D.FrameBufferSize.x $WW3D.FrameBufferSize.y G16R1
 var texture RA3DR_GBuffer3 $WW3D.FrameBufferSize.x $WW3D.FrameBufferSize.y R32F
 var shader DeferredSunAmbientShader DeferredSunAmbient.fx
 // var shader DeferredDebugShader DeferredDebug.fx
-var shader SkyboxShader Skybox.fx
+var shader SkyShader Sky.fx
+var shader DeferredPointLightShader FXdeferredpointlight.fx
 var shader DeferredUnderwaterShader DeferredUnderwater.fx
 var shader TerrainShader Terrain.fx
 var shader ObjGenericShader objectsgeneric.fx
@@ -165,8 +167,13 @@ var shader ObjAlliedShader objectsallied.fx
 var shader ObjSovietShader objectssoviet.fx
 var shader ObjJapanShader objectsjapan.fx
 var shader ObjPBRShader objectspbr.fx
+var shader ObjNoTextureShader objectsnotexture.fx
 var shader ObjAlliedTreadShader objectsalliedtread.fx
 var shader ObjLightmapShader objectsgenericlightmap.fx
+var shader ObjLightmapReflShader objectsgenericlightmapreflection.fx
+var shader ObjPsyonicShader objectspsyonic.fx
+var shader ObjXrayShader objectsxray.fx
+var shader ObjLightmapXrayShader objectsgenericlightmapxray.fx
 var shader ObjRoadsShader objectsroads.fx
 var shader NormalMappedShader normalmapped.fx
 var shader BldgGenericShader buildingsgeneric.fx
@@ -284,6 +291,7 @@ proc updateShadowTexture
 
 		endShadowOverrideTechnique
 		shadowMap.endUpdate
+		settexture Sas Shadow[0].ShadowMap ShadowMapTexture
 		
 
 
@@ -427,7 +435,7 @@ proc PostEffectDistortion
 		
 		callproc copyFrameBufferToTexture
 
-		setclearcolor 0.5 0.5 1 1
+		setclearcolor 0.5 0.5 0 1
 		clearcolor  
 		
 		renderbin Distorter
@@ -506,7 +514,11 @@ proc PostEffectBloom
 		settexture Deferred BloomInnerHistory RA3DR_BloomInnerHistory
 		setshader PostEffectBloomShader TemporalBloomInnerUpdate
 		renderfullquad
-		stretchrect RA3DR_BloomInnerWork RA3DR_BloomInnerHistory
+
+		settarget 0 RA3DR_BloomInnerHistory
+		settexture PostEffect Bloom.SourceTexture RA3DR_BloomInnerWork
+		setshader PostEffectBloomShader TemporalBloomInnerCrossBlur
+		renderfullquad
 
 		settarget 0 RA3DR_BloomOuterWork
 		settexture PostEffect Bloom.SourceTexture RA3DR_BloomInnerHistory
@@ -594,6 +606,8 @@ proc updateWaterReflection
 		 
 		 
 		setbool Particle ReallyRenderSoftParticles false
+		setbool Deferred IsReflectionPass true
+		setbool Deferred ParticleShadowEnabled false
 		
 		setdepth DepthBuffer	 
 		settarget 0 WaterReflectionTexture
@@ -603,7 +617,7 @@ proc updateWaterReflection
 		clear
 
 		setcamera Reflection
-		setshader SkyboxShader WaterReflection
+		setshader SkyShader WaterReflection
 		renderfullquad
 		visibleobjects Reflection
 		
@@ -619,6 +633,9 @@ proc updateWaterReflection
 		endif
 
 		renderbin Bridge
+		if DebugToggle BaselineRendering.IsEnabled
+			renderProps
+		endif
 		
         beginevent RenderCasters_Units
 		    callproc renderBinsUnit
@@ -638,7 +655,9 @@ proc updateWaterReflection
 			endif
 		endif
 
-		renderbin StaticSort5  
+		setshaderoverride DeferredPointLightShader WaterReflection
+		renderbin StaticSort5
+		clearshaderoverride DeferredPointLightShader
 		callproc renderBinsStaticSort
 		renderbin Transparent
 		renderParticles
@@ -653,27 +672,9 @@ proc updateWaterReflection
 		settexture Water ReflectionTexture WaterReflectionTexture
 		
 		setbool Particle ReallyRenderSoftParticles true
+		setbool Deferred IsReflectionPass false
 		
 		endevent UpdateWaterReflection
-	else
-		 
-	endif
-endproc
-
-proc updateWaterRefraction
-	if Water IsRefractionVisible
-		 
-
-
-
-		if WW3D IsUsingFrameRenderTarget
-			stretchrect FrameRenderTarget PostEffectFrameBufferTexture
-		else
-			stretchrect FrameBuffer PostEffectFrameBufferTexture
-		endif
-
-		
-		settexture Water RefractionTexture PostEffectFrameBufferTexture
 	else
 		 
 	endif
@@ -805,29 +806,8 @@ endproc
 
 
 
-var shader UnderwaterDeferredShader UnderwaterDeferred.fx
-
 var texture DepthLutTexture FXDepthLut
 var texture CausticsTexture FXCaustics
-
-proc renderUnderwaterDeferred
-	settexture Water DepthLutTexture DepthLutTexture
-	settexture Water CausticsTexture CausticsTexture
-
-	if Water IsReflectionVisible
-		beginevent RenderUnderwaterDeferred
-		
-		setshader UnderwaterDeferredShader Tint
-		renderquad
-
-		if DebugToggle RenderCaustics.IsEnabled
-			setshader UnderwaterDeferredShader Caustics
-			renderquad
-		endif
-
-		endevent RenderUnderwaterDeferred
-	endif
-endproc
 
 // Deferred override helpers (Group A + Group B into GBuffer; Group A only into LightPass)
 proc setDeferredGBufferOverrides
@@ -836,8 +816,13 @@ proc setDeferredGBufferOverrides
 	setshaderoverride ObjSovietShader GBuffer
 	setshaderoverride ObjJapanShader GBuffer
 	setshaderoverride ObjPBRShader GBuffer
+	setshaderoverride ObjNoTextureShader GBuffer
 	setshaderoverride ObjAlliedTreadShader GBuffer
 	setshaderoverride ObjLightmapShader GBuffer
+	setshaderoverride ObjLightmapReflShader GBuffer
+	setshaderoverride ObjPsyonicShader GBuffer
+	setshaderoverride ObjXrayShader GBuffer
+	setshaderoverride ObjLightmapXrayShader GBuffer
 	setshaderoverride ObjRoadsShader GBuffer
 	setshaderoverride NormalMappedShader GBuffer
 	setshaderoverride BldgGenericShader GBuffer
@@ -859,8 +844,8 @@ proc setDeferredGBufferOverrides
 	setshaderoverride TreeSwayShader GBuffer
 	setshaderoverride BasicW3DShader GBuffer
 	setshaderoverride BasicW3DHDRShader GBuffer
-	setshaderoverride DefaultW3DShader Skip
-	setshaderoverride DefaultW3DNoFogShader Skip
+	setshaderoverride DefaultW3DShader GBuffer
+	setshaderoverride DefaultW3DNoFogShader GBuffer
 endproc
 
 proc clearDeferredGBufferOverrides
@@ -869,8 +854,13 @@ proc clearDeferredGBufferOverrides
 	clearshaderoverride ObjSovietShader
 	clearshaderoverride ObjJapanShader
 	clearshaderoverride ObjPBRShader
+	clearshaderoverride ObjNoTextureShader
 	clearshaderoverride ObjAlliedTreadShader
 	clearshaderoverride ObjLightmapShader
+	clearshaderoverride ObjLightmapReflShader
+	clearshaderoverride ObjPsyonicShader
+	clearshaderoverride ObjXrayShader
+	clearshaderoverride ObjLightmapXrayShader
 	clearshaderoverride ObjRoadsShader
 	clearshaderoverride NormalMappedShader
 	clearshaderoverride BldgGenericShader
@@ -902,8 +892,13 @@ proc setDeferredLightPassOverrides
 	setshaderoverride ObjSovietShader LightPass
 	setshaderoverride ObjJapanShader LightPass
 	setshaderoverride ObjPBRShader LightPass
+	setshaderoverride ObjNoTextureShader LightPass
 	setshaderoverride ObjAlliedTreadShader LightPass
 	setshaderoverride ObjLightmapShader LightPass
+	setshaderoverride ObjLightmapReflShader LightPass
+	setshaderoverride ObjPsyonicShader LightPass
+	setshaderoverride ObjXrayShader LightPass
+	setshaderoverride ObjLightmapXrayShader LightPass
 	setshaderoverride ObjRoadsShader LightPass
 	setshaderoverride NormalMappedShader LightPass
 	setshaderoverride BldgGenericShader LightPass
@@ -925,6 +920,8 @@ proc setDeferredLightPassOverrides
 	setshaderoverride TreeSwayShader LightPass
 	setshaderoverride BasicW3DShader LightPass
 	setshaderoverride BasicW3DHDRShader LightPass
+	setshaderoverride DefaultW3DShader LightPass
+	setshaderoverride DefaultW3DNoFogShader LightPass
 endproc
 
 proc clearDeferredLightPassOverrides
@@ -933,8 +930,13 @@ proc clearDeferredLightPassOverrides
 	clearshaderoverride ObjSovietShader
 	clearshaderoverride ObjJapanShader
 	clearshaderoverride ObjPBRShader
+	clearshaderoverride ObjNoTextureShader
 	clearshaderoverride ObjAlliedTreadShader
 	clearshaderoverride ObjLightmapShader
+	clearshaderoverride ObjLightmapReflShader
+	clearshaderoverride ObjPsyonicShader
+	clearshaderoverride ObjXrayShader
+	clearshaderoverride ObjLightmapXrayShader
 	clearshaderoverride ObjRoadsShader
 	clearshaderoverride NormalMappedShader
 	clearshaderoverride BldgGenericShader
@@ -956,38 +958,47 @@ proc clearDeferredLightPassOverrides
 	clearshaderoverride TreeSwayShader
 	clearshaderoverride BasicW3DShader
 	clearshaderoverride BasicW3DHDRShader
+	clearshaderoverride DefaultW3DShader
+	clearshaderoverride DefaultW3DNoFogShader
 endproc
 
-// Prop Emissive pass: ObjLightmap/BasicW3D*/Infantry->LightPass, DefaultW3D*->Default, others->Skip
+// Prop Emissive pass: uniform semantic override (empty 0-pass PropEmissive inside opting-out shaders)
 proc setDeferredPropEmissiveOverrides
-	setshaderoverride ObjGenericShader Skip
-	setshaderoverride ObjAlliedShader Skip
-	setshaderoverride ObjSovietShader Skip
-	setshaderoverride ObjJapanShader Skip
-	setshaderoverride ObjPBRShader LightPass
-	setshaderoverride ObjAlliedTreadShader Skip
-	setshaderoverride ObjLightmapShader LightPass
-	setshaderoverride ObjRoadsShader Skip
-	setshaderoverride NormalMappedShader Skip
-	setshaderoverride BldgGenericShader Skip
-	setshaderoverride BldgAlliedShader Skip
-	setshaderoverride BldgSovietShader Skip
-	setshaderoverride BldgJapanShader Skip
-	setshaderoverride BldgDmgFillShader Skip
-	setshaderoverride BldgJapanBuildupShader Skip
-	setshaderoverride ObjFrozenShader Skip
-	setshaderoverride ObjFactionFrozenShader Skip
-	setshaderoverride BldgGenericFrozenShader Skip
-	setshaderoverride BldgFactionFrozenShader Skip
-	setshaderoverride ObjIronCurtainShader Skip
-	setshaderoverride ObjTeslaShader Skip
-	setshaderoverride ObjTerrainShader Skip
-	setshaderoverride InfantryShader LightPass
-	setshaderoverride InfantryFrozenShader Skip
-	setshaderoverride TreeShader Skip
-	setshaderoverride TreeSwayShader Skip
-	setshaderoverride BasicW3DShader LightPass
-	setshaderoverride BasicW3DHDRShader LightPass
+	setshaderoverride ObjGenericShader PropEmissive
+	setshaderoverride ObjAlliedShader PropEmissive
+	setshaderoverride ObjSovietShader PropEmissive
+	setshaderoverride ObjJapanShader PropEmissive
+	setshaderoverride ObjPBRShader PropEmissive
+	setshaderoverride ObjNoTextureShader PropEmissive
+	setshaderoverride ObjAlliedTreadShader PropEmissive
+	setshaderoverride ObjLightmapShader PropEmissive
+	setshaderoverride ObjLightmapReflShader PropEmissive
+	setshaderoverride ObjPsyonicShader PropEmissive
+	setshaderoverride ObjXrayShader PropEmissive
+	setshaderoverride ObjLightmapXrayShader PropEmissive
+	setshaderoverride ObjRoadsShader PropEmissive
+	setshaderoverride NormalMappedShader PropEmissive
+	setshaderoverride BldgGenericShader PropEmissive
+	setshaderoverride BldgAlliedShader PropEmissive
+	setshaderoverride BldgSovietShader PropEmissive
+	setshaderoverride BldgJapanShader PropEmissive
+	setshaderoverride BldgDmgFillShader PropEmissive
+	setshaderoverride BldgJapanBuildupShader PropEmissive
+	setshaderoverride ObjFrozenShader PropEmissive
+	setshaderoverride ObjFactionFrozenShader PropEmissive
+	setshaderoverride BldgGenericFrozenShader PropEmissive
+	setshaderoverride BldgFactionFrozenShader PropEmissive
+	setshaderoverride ObjIronCurtainShader PropEmissive
+	setshaderoverride ObjTeslaShader PropEmissive
+	setshaderoverride ObjTerrainShader PropEmissive
+	setshaderoverride InfantryShader PropEmissive
+	setshaderoverride InfantryFrozenShader PropEmissive
+	setshaderoverride TreeShader PropEmissive
+	setshaderoverride TreeSwayShader PropEmissive
+	setshaderoverride BasicW3DShader PropEmissive
+	setshaderoverride BasicW3DHDRShader PropEmissive
+	setshaderoverride DefaultW3DShader PropEmissive
+	setshaderoverride DefaultW3DNoFogShader PropEmissive
 endproc
 
 proc clearDeferredPropEmissiveOverrides
@@ -996,8 +1007,13 @@ proc clearDeferredPropEmissiveOverrides
 	clearshaderoverride ObjSovietShader
 	clearshaderoverride ObjJapanShader
 	clearshaderoverride ObjPBRShader
+	clearshaderoverride ObjNoTextureShader
 	clearshaderoverride ObjAlliedTreadShader
 	clearshaderoverride ObjLightmapShader
+	clearshaderoverride ObjLightmapReflShader
+	clearshaderoverride ObjPsyonicShader
+	clearshaderoverride ObjXrayShader
+	clearshaderoverride ObjLightmapXrayShader
 	clearshaderoverride ObjRoadsShader
 	clearshaderoverride NormalMappedShader
 	clearshaderoverride BldgGenericShader
@@ -1019,6 +1035,8 @@ proc clearDeferredPropEmissiveOverrides
 	clearshaderoverride TreeSwayShader
 	clearshaderoverride BasicW3DShader
 	clearshaderoverride BasicW3DHDRShader
+	clearshaderoverride DefaultW3DShader
+	clearshaderoverride DefaultW3DNoFogShader
 endproc
 
 // Deferred procs placed after ShadowMapTexture & DepthLutTexture declarations (avoids SCRAPE forward-ref NULL)
@@ -1052,8 +1070,13 @@ proc renderDeferredGBufferAndSunAmbient
 	renderScorchMarks
 	clearshaderoverride TerrainShader
 
-	// Re-bind RT3 and render all Group A + Group B opaque scene objects into 4-MRT G-Buffer
+	// 2-MRT TerrainTracks: blend RT0 (0.5x sRGB) and RT1 (rough matte) only
+	settarget 2 NULL
+	renderTerrainTracks
+	settarget 2 RA3DR_GBuffer2
 	settarget 3 RA3DR_GBuffer3
+
+	// Render all Group A + Group B opaque scene objects into 4-MRT G-Buffer
 	callproc setDeferredGBufferOverrides
 	renderbin TerrainLikeGroundObject
 	renderbin Bridge
@@ -1085,9 +1108,6 @@ proc renderDeferredGBufferAndSunAmbient
 	clearcolor
 
 	setcamera Viewer
-	setshader SkyboxShader Default
-	renderfullquad
-
 	settexture Deferred GBuffer0 RA3DR_GBuffer0
 	settexture Deferred GBuffer1 RA3DR_GBuffer1
 	settexture Deferred GBuffer2 RA3DR_GBuffer2
@@ -1098,6 +1118,9 @@ proc renderDeferredGBufferAndSunAmbient
 	setshader DeferredSunAmbientShader Default
 	// Debug G-Buffer view: comment DeferredSunAmbientShader above & uncomment DeferredDebugShader below
 	// setshader DeferredDebugShader Default
+	renderfullquad
+
+	setshader SkyShader Default
 	renderfullquad
 	endevent TerrainDeferredComposite
 
@@ -1120,6 +1143,7 @@ proc renderUnderwaterFirstPass
 			setshader DeferredUnderwaterShader TintHalf
 			renderfullquad
 			if DebugToggle RenderCaustics.IsEnabled
+				settexture Deferred GBuffer2 RA3DR_GBuffer2
 				setshader DeferredUnderwaterShader Caustics
 				renderfullquad
 			endif
@@ -1150,7 +1174,7 @@ proc renderDeferredLocalLights
 	callproc clearDeferredLightPassOverrides
 	endevent DeferredObjectLightPass
 
-	// Pass A2: Prop Emissive/LightPass (ObjLightmap/BasicW3D* LightPass, DefaultW3D* Default, others Skip)
+	// Pass A2: Prop Emissive/LightPass (uniform semantic PropEmissive override)
 	beginevent DeferredPropEmissivePass
 	callproc setDeferredPropEmissiveOverrides
 	renderProps
@@ -1170,6 +1194,13 @@ proc renderDeferredLocalLights
 	renderTerrain
 	clearshaderoverride TerrainShader
 	endevent TerrainPointLightPass
+
+	// Pass C: True 4-MRT deferred point light volumes (StaticSort5, read-only G-Buffer, backface Early-Z)
+	beginevent DeferredPointLightVolumePass
+	setshaderoverride DeferredPointLightShader DeferredLight
+	renderbin StaticSort5
+	clearshaderoverride DeferredPointLightShader
+	endevent DeferredPointLightVolumePass
 
 	// Clear Stencil bit 2 (0x04) before renderDecals while preserving bits 0..1, 3..6, 7
 	beginevent ClearDeferredLightStencil
@@ -1321,6 +1352,7 @@ proc InGame
 	setbool WW3D IsAntiAliasingEnabled false
 	callproc initCustomTextures
 	setbool Deferred IsEnabled true
+	setbool Deferred IsReflectionPass false
 	
 	callproc updateFrameRenderTargetToUse
 
@@ -1333,10 +1365,6 @@ proc InGame
 
 	callproc renderDeferredGBufferAndSunAmbient
 
-	// Remaining forward ground/sort items before UnderwaterFirstPass
-	renderTerrainTracks
-	renderbin StaticSort5
-
 	callproc renderUnderwaterFirstPass
 	callproc renderDeferredLocalLights
 	callproc renderUnderwaterSecondPass
@@ -1347,6 +1375,7 @@ proc InGame
 	setcamera Viewer
 	visibleobjects Frame
 
+	setbool Deferred ParticleShadowEnabled false
 	if DebugToggle RenderUnderwater.IsEnabled
 		beginevent RenderUnderwaterParticles
 			renderbin Underwater
@@ -1372,6 +1401,11 @@ proc InGame
 	callproc renderBinsStaticSort
 	
 	setbool Particle ReallyRenderSoftParticles true
+	if Sas ShadowMappingEnabled
+		setbool Deferred ParticleShadowEnabled true
+	else
+		setbool Deferred ParticleShadowEnabled false
+	endif
 	if DebugToggle RenderParticles.IsEnabled
 		renderParticles
 	endif
