@@ -1,33 +1,51 @@
 /* ============================================================================
-DefaultW3D.FX — Unlit Emissive/Multi-Texture Forward Shader + GBuffer Skip
+DefaultW3D.FX — Full-Quality Forward Effect Shader (Zero G-Buffer Pollution)
 [ALLOW_INCLUDE: NO - Standalone FX]
 
 - Purpose:
-  Zero-GBuffer-pollution unlit forward shader for blinking indicators and self-lit
-  W3D effects (0-pass Skip {} in GBuffer; unlit Default in LightPass/Transparent/StaticSort).
+  Forward-only shader for blinking indicators, propellers, rocket exhaust, glass,
+  and dual-UV scrolling W3D effects. Empty 0-pass GBuffer {}; full forward Default,
+  LightPass, and PropEmissive driven by official ExpressionEvaluator="DefaultW3D".
 - Completed:
-  * Restored TexCoordMapper_0 (Direct/ScaleMove/Video), UseWorldCords, TexCoordMapper_1,
-    NumTextures (0..2), SecondaryTextureBlendMode (0..3), HouseColorPulse, and signed EdgeFadeOut.
-  * Removed sunlight/shadows/clouds/fog; folded ColorDiffuse into unlit emissive; passed
-    Color_Opacity via TEXCOORD (avoiding COLOR0 [0,1] clamping); outputs linear HDR.
+  * CRITICAL FIX: Moved technique Default to Index 0 (previously Skip was Index 0!).
+  * Removed all normal/lighting math from VS; PS computes ddx/ddy flat facet normal,
+    signed EdgeFadeOut, full lighting, TrilinearShadowPCF, and reflection-vector R.L
+    parabolic specular fitted to Shininess (no half-vector seam jumps on glass edges).
+  * VS samples CloudTexture and performs ShadowMap perspective divide into one float4
+    (ShadowUVZ_Cloud); pre-multiplies EmissiveAmb_Alpha and DiffTint in VS.
+  * Added ColorAmbient, dot(64, ColorDiffuse + ColorSpecular) < 1 pure-emissive fast path,
+    and overhead (0,0,1) sun (no cloud/shadow, no split) for DefaultW3DNoFogNoCloud.FX.
+  * Consolidated shader arrays: VS[3] (bones 0..2), PS[6] (NumTextures 0..2 x lit/emissive).
+  * Zero PointLight loops, zero Shroud sampling, zero hardcoded RenderBin (StaticSort4 commented).
 - Planned:
-  * Verify in-game blinking lights, video-frame UV animation, and SecondaryTextureBlendMode.
+  * Verify blinking lights, propellers, rocket trails, and glass in-game.
 - Caveats:
   * Shared source for DefaultW3DNoFogNoCloud.FX (#define DEFAULTW3D_NO_CAST_SHADOWS).
   * MUST preserve EA typos: EmissiveHDRMultipler (no 'i') and UseWorldCords (one 'o').
   * Skip-list constants (OpacityOverride etc.) must not be used in pass states/preshaders.
 ============================================================================ */
 
+#define SPECIAL_SAS_HEADER
 #include "COMMON.FXH"
 
+int _SasGlobal : SasGlobal
+<
+    string UIWidget = "None";
+    int3   SasVersion = int3(1, 0, 0);
+    int    MaxLocalLights = 0;
+    // string RenderBin = "StaticSort4"; // Uncomment if occlusion sorting issues arise
+> = 0;
+
 // ============================================================================
-// Centralized Magic Constants (dyadic / UNORM-aligned)
+// Centralized Constants
 // ============================================================================
 
 static const float DEFAULTW3D_RECOLOR_DESAT      = 0.25;            // Exact 1/4 white blend for DefaultW3D house color
 static const float DEFAULTW3D_PULSE_FREQ         = 2.0;             // HouseColorPulse sine frequency (rad/s)
 static const float DEFAULTW3D_PULSE_BIAS         = 1.2;             // HouseColorPulse DC offset (>1 to prevent full blackout)
 static const float DEFAULTW3D_EDGE_MIN_SHARPNESS = 1.0 / 128.0;     // Threshold below which EdgeFadeOut disables Fresnel fade
+static const float DEFAULTW3D_SHADOW_DEPTH_SCALE = 255.0;           // Depth contrast matching DeferredSunAmbient PCF
+static const float DEFAULTW3D_SHADOW_BIAS_OBJECT = 1.25;            // PCF start bias for non-ground objects
 
 static const int   DEFAULTW3D_BLEND_OPAQUE       = 0;               // BlendMode: opaque
 static const int   DEFAULTW3D_BLEND_ALPHA        = 1;               // BlendMode: alpha
@@ -36,35 +54,39 @@ static const int   DEFAULTW3D_BLEND_ADDITIVE     = 2;               // BlendMode
 static const int   SECTEX_MODULATE               = 0;               // SecondaryTextureBlendMode: color *= tex1
 static const int   SECTEX_MODULATE2X             = 1;               // SecondaryTextureBlendMode: color *= tex1 * 2
 static const int   SECTEX_ALPHABLEND             = 2;               // SecondaryTextureBlendMode: lerp(color, tex1, color.a)
-static const int   SECTEX_SPECULARALPHA          = 3;               // SecondaryTextureBlendMode: specular alpha (no-op unlit)
+static const int   SECTEX_SPECULARALPHA          = 3;               // SecondaryTextureBlendMode: specularColor * color.a
 
 static const int   UVMAP_DIRECT                  = 0;               // TexCoordMapper: direct UV pass-through
 static const int   UVMAP_SCALEMOVE               = 1;               // TexCoordMapper: uv * xy + Time * zw
 static const int   UVMAP_VIDEO                   = 2;               // TexCoordMapper_0: flipbook video animation
 
 // ============================================================================
-// Material Parameters & Samplers (Exact EA Spellings Preserved; Zero Anisotropy)
+// Material Parameters & Samplers (Exact EA Spellings; Zero Anisotropy, Zero Shroud)
 // ============================================================================
 
+float3 ColorAmbient
+<   string UIName = "ColorAmbient";
+    string UIWidget = "Color"; > = float3(1.0, 1.0, 1.0);
+
 float3 ColorDiffuse
-<   string UIName = "Diffuse Material Color";
+<   string UIName = "ColorDiffuse";
     string UIWidget = "Color"; > = float3(1.0, 1.0, 1.0);
 
 float3 ColorSpecular
-<   string UIName = "Specular Material Color";
+<   string UIName = "ColorSpecular";
     string UIWidget = "Color"; > = float3(0.0, 0.0, 0.0);
 
 float  Shininess
-<   string UIName = "Specular Shininess";
+<   string UIName = "Shininess";
     string UIWidget = "Slider";
     float  UIMax = 100.0; > = 1.0;
 
 float3 ColorEmissive
-<   string UIName = "Emissive Material Color";
+<   string UIName = "ColorEmissive";
     string UIWidget = "Color"; > = float3(0.0, 0.0, 0.0);
 
 float  EmissiveHDRMultipler
-<   string UIName = "Emissive HDR Multiplier";
+<   string UIName = "EmissiveHDRMultipler";
     string UIWidget = "Slider";
     float  UIMax = 200.0; > = 1.0;
 
@@ -73,15 +95,15 @@ float  Opacity
     string UIWidget = "Slider"; > = 1.0;
 
 float  EdgeFadeOut
-<   string UIName = "Edge fade out";
+<   string UIName = "EdgeFadeOut";
     string UIWidget = "Slider"; > = 0.0;
 
 int    NumTextures
-<   string UIName = "Number of textures to use";
+<   string UIName = "NumTextures";
     int    UIMin = 0;
     int    UIMax = 2; > = 1;
 
-texture Texture_0 < string UIName = "Base Texture"; >;
+texture Texture_0 < string UIName = "Texture_0"; >;
 sampler2D Texture_0Sampler < string Texture = "Texture_0"; > = sampler_state
 {
     Texture       = <Texture_0>;
@@ -93,7 +115,7 @@ sampler2D Texture_0Sampler < string Texture = "Texture_0"; > = sampler_state
     AddressV      = 1;
 };
 
-texture Texture_1 < string UIName = "Secondary Texture"; >;
+texture Texture_1 < string UIName = "Texture_1(Secondary)"; >;
 sampler2D Texture_1Sampler < string Texture = "Texture_1"; > = sampler_state
 {
     Texture       = <Texture_1>;
@@ -105,28 +127,61 @@ sampler2D Texture_1Sampler < string Texture = "Texture_1"; > = sampler_state
     AddressV      = 1;
 };
 
-bool   UseRecolorColors          < string UIName = "Allow House Color"; >              = false;
-bool   HouseColorPulse           < string UIName = "House Color Pulse Enable"; >       = false;
-bool   UseWorldCords             < string UIName = "World UV Enable"; >                = false;
-bool   DepthWriteEnable          < string UIName = "Depth Write Enable"; >             = true;
-bool   AlphaTestEnable           < string UIName = "Alpha Test Enable"; >              = false;
-bool   CullingEnable             < string UIName = "Culling Enable"; >                 = true;
-int    BlendMode                 < string UIName = "Blend mode (0: opaque, 1: alpha, 2: additive)"; int UIMin = 0; int UIMax = 2; > = 0;
-int    SecondaryTextureBlendMode < string UIName = "Sec tex func (0: mul, 1: mul2x, 2: alph, 3: specularAlph)"; int UIMin = 0; int UIMax = 3; > = 0;
+#if !defined(DEFAULTW3D_NO_CAST_SHADOWS)
+texture CloudTexture
+<   string UIWidget = "None";
+    string SasBindAddress = "Terrain.Cloud.Texture"; >;
+sampler2D CloudTextureSampler
+<   string Texture = "CloudTexture";
+    string SasBindAddress = "Terrain.Cloud.Texture"; > = sampler_state
+{
+    Texture   = <CloudTexture>;
+    MinFilter = 2;
+    MagFilter = 2;
+    MipFilter = 2;
+    AddressU  = 1;
+    AddressV  = 1;
+};
 
-int    TexCoordMapper_0          < string UIName = "TexMapper0 (0: direct, 1: scl/move, 2: video)"; int UIMin = 0; int UIMax = 2; > = 0;
-float4 TexCoordTransform_0       < string UIName = "UV0 Scl/Move"; string UIWidget = "Spinner"; int UIMin = -1000; int UIMax = 1000; > = float4(1.0, 1.0, 0.0, 0.0);
+texture ShadowMap
+<   string UIWidget = "None";
+    string SasBindAddress = "Sas.Shadow[0].ShadowMap"; >;
+sampler2D ShadowMapSampler
+<   string Texture = "ShadowMap";
+    string SasBindAddress = "Sas.Shadow[0].ShadowMap"; > = sampler_state
+{
+    Texture     = <ShadowMap>;
+    MinFilter   = 1;
+    MagFilter   = 1;
+    MipFilter   = 0;
+    AddressU    = 4;
+    AddressV    = 4;
+    BorderColor = 0xFFFFFFFF;
+};
+#endif
+
+bool   UseRecolorColors          < string UIName = "UseRecolorColors"; >              = false;
+bool   HouseColorPulse           < string UIName = "HouseColorPulse"; >       = false;
+bool   UseWorldCords             < string UIName = "UseWorldCords(UV)"; >                = false;
+bool   DepthWriteEnable          < string UIName = "DepthWriteEnable"; >             = true;
+bool   AlphaTestEnable           < string UIName = "AlphaTestEnable"; >              = false;
+bool   CullingEnable             < string UIName = "CullingEnable"; >                 = true;
+int    BlendMode                 < string UIName = "BlendMode(0=opaque/1=alpha/2=add)"; int UIMin = 0; int UIMax = 2; > = 0;
+int    SecondaryTextureBlendMode < string UIName = "SecondaryTextureBlendMode(0=mul/1=mul2x/2=alpha/3=specAlpha)"; int UIMin = 0; int UIMax = 3; > = 0;
+
+int    TexCoordMapper_0          < string UIName = "TexCoordMapper_0(0=direct/1=scl/move/2=video)"; int UIMin = 0; int UIMax = 2; > = 0;
+float4 TexCoordTransform_0       < string UIName = "TexCoordTransform_0(UV0Scl.xy/Move.xy)"; string UIWidget = "Spinner"; int UIMin = -1000; int UIMax = 1000; > = float4(1.0, 1.0, 0.0, 0.0);
 float4 TextureAnimation_FPS_NumPerRow_LastFrame_FrameOffset_0
-<   string UIName = "UV0 Video Tex";
+<   string UIName = "TextureAnimation_FPS_NumPerRow_LastFrame_FrameOffset_0(UV0VideoTex)";
     string UIWidget = "Spinner";
     float4 UIMin = float4(-100.0, 1.0, 1.0, 0.0);
     float4 UIMax = float4(100.0, 32.0, 1024.0, 1024.0); > = float4(0.0, 1.0, 1.0, 0.0);
 
-int    TexCoordMapper_1          < string UIName = "TexMapper1 (0: direct, 1: scl/move)"; int UIMin = 0; int UIMax = 1; > = 0;
-float4 TexCoordTransform_1       < string UIName = "UV1 Scl/Move"; string UIWidget = "Spinner"; int UIMin = -1000; int UIMax = 1000; > = float4(1.0, 1.0, 0.0, 0.0);
+int    TexCoordMapper_1          < string UIName = "TexCoordMapper_1(0=direct/1=scl/move)"; int UIMin = 0; int UIMax = 1; > = 0;
+float4 TexCoordTransform_1       < string UIName = "TexCoordTransform_1(UV1 Scl/Move)"; string UIWidget = "Spinner"; int UIMin = -1000; int UIMax = 1000; > = float4(1.0, 1.0, 0.0, 0.0);
 
 // ============================================================================
-// Pure Math, Skinning & Video Flipbook Helpers
+// Pure Math, Skinning, Video Flipbook & PCF Helpers
 // ============================================================================
 
 // Rotates a 3D vector by unit quaternion q = (x, y, z, w)
@@ -160,16 +215,31 @@ float2 CalculateVideoTextureOffset(float4 fpsNumPerRowLastFrameOffset)
     return uvOffset;
 }
 
+#if !defined(DEFAULTW3D_NO_CAST_SHADOWS)
+// Evaluates 2x2 bilinear PCF shadow visibility (aligned with DeferredSunAmbient.FX)
+float TrilinearShadowPCF(sampler2D shadowSampler, float3 shadowUV, float4 sm4, float shadowBias)
+{
+    float4 samples;
+    samples.x = tex2Dlod(shadowSampler, float4(shadowUV.xy,          0.0, 0.0)).x;
+    samples.y = tex2Dlod(shadowSampler, float4(shadowUV.xy + sm4.yz, 0.0, 0.0)).x;
+    samples.z = tex2Dlod(shadowSampler, float4(shadowUV.xy + sm4.zx, 0.0, 0.0)).x;
+    samples.w = tex2Dlod(shadowSampler, float4(shadowUV.xy + sm4.zw, 0.0, 0.0)).x;
+
+    float2 fracUV = frac(shadowUV.xy / sm4.w);
+    float4 lit    = saturate((samples - shadowUV.z) * DEFAULTW3D_SHADOW_DEPTH_SCALE + shadowBias);
+    float2 bLR    = lerp(lit.xy, lit.zw, fracUV.x);
+    return lerp(bLR.x, bLR.y, fracUV.y);
+}
+#endif
+
 // ============================================================================
-// Vertex Structures & 0/1/2-Bone Skinning
+// Vertex Structures & Position-Only 0/1/2-Bone Skinning
 // ============================================================================
 
 struct VSInputDefault
 {
     float4 position0    : POSITION0;
     float4 position1    : POSITION1;
-    float4 normal0      : NORMAL0;
-    float4 normal1      : NORMAL1;
     int4   blendindices : BLENDINDICES;
     float4 blendweight  : BLENDWEIGHT;
     float4 texcoord0    : TEXCOORD0;
@@ -180,9 +250,13 @@ struct VSInputDefault
 struct VSOutputDefault
 {
     float4 Position          : POSITION;
-    float4 Color_Opacity     : TEXCOORD0;
-    float4 BaseAndSecUV      : TEXCOORD1;
-    float  SignedFresnel     : TEXCOORD2;
+    float4 BaseAndSecUV      : TEXCOORD0; // xy: UV0, zw: UV1
+    float4 EmissiveAmb_Alpha : TEXCOORD1; // rgb: (Emissive*HDR + Ambient*ColorAmbient)*vtxRgb, a: opacity
+    float3 WorldPE           : TEXCOORD2; // worldPos - EyePosition (for PS ddx/ddy flatN & viewDir)
+    float3 DiffTint          : TEXCOORD3; // ColorDiffuse * vtxRgb
+#if !defined(DEFAULTW3D_NO_CAST_SHADOWS)
+    float4 ShadowUVZ_Cloud   : TEXCOORD4; // xyz: shadowClip.xyz/w, w: linear cloud luma
+#endif
 };
 
 struct VSOutputDefaultShadow
@@ -193,42 +267,31 @@ struct VSOutputDefaultShadow
     float  Opacity   : TEXCOORD2;
 };
 
-// Transforms DefaultW3D vertex across 0/1/2 bones using even-indexed WorldBones
-void TransformDefaultVertex(
+// Transforms DefaultW3D position & bone opacity across 0/1/2 bones (no normal math in VS)
+void TransformDefaultPosition(
     VSInputDefault i,
     uniform int    BonePerVertex,
-    uniform bool   needNormal,
     out float3     outWorldPos,
-    out float3     outWorldN,
     out float      outBoneAlpha
 )
 {
-    outWorldN    = float3(0.0, 0.0, 1.0);
     outBoneAlpha = 1.0;
 
     if (BonePerVertex == 0)
     {
         outWorldPos = mul(float4(i.position0.xyz, 1.0), World).xyz; // Rigid transform via c124..c126
-        if (needNormal)
-        {
-            outWorldN = mul(i.normal0.xyz, (float3x3)World);
-        }
     }
     else if (BonePerVertex == 1)
     {
-        int    boneIdx  = i.blendindices.x * 2; // Safe even bone index
+        int    boneIdx  = i.blendindices.x * 2;                     // Safe even bone index
         float4 boneQuat = WorldBones[boneIdx];
         float4 boneOff  = WorldBones[boneIdx + 1];
         outWorldPos     = QuaternionRotateVector(boneQuat, i.position0.xyz) + boneOff.xyz;
         outBoneAlpha    = boneOff.w;
-        if (needNormal)
-        {
-            outWorldN = QuaternionRotateVector(boneQuat, i.normal0.xyz);
-        }
     }
     else
     {
-        int2   boneIdx = i.blendindices.xy * 2; // Safe even bone pair
+        int2   boneIdx = i.blendindices.xy * 2;                     // Safe even bone pair
         float4 q0      = WorldBones[boneIdx.x];
         float4 off0    = WorldBones[boneIdx.x + 1];
         float4 q1      = WorldBones[boneIdx.y];
@@ -237,82 +300,76 @@ void TransformDefaultVertex(
         float3 wp1     = QuaternionRotateVector(q1, i.position1.xyz) + off1.xyz;
         outWorldPos    = wp0 * i.blendweight.x + wp1 * i.blendweight.y;
         outBoneAlpha   = off0.w * i.blendweight.x + off1.w * i.blendweight.y;
-        if (needNormal)
-        {
-            float3 wn0 = QuaternionRotateVector(q0, i.normal0.xyz);
-            float3 wn1 = QuaternionRotateVector(q1, i.normal1.xyz);
-            outWorldN  = wn0 * i.blendweight.x + wn1 * i.blendweight.y;
-        }
-    }
-
-    if (needNormal)
-    {
-        outWorldN = normalize(outWorldN);
     }
 }
 
 // ============================================================================
-// Vertex Shaders (Unlit Forward Default, Shadow/Depth)
+// Vertex Shaders (Zero Normal/Lighting Math; Pre-Multiplied Colors)
 // ============================================================================
 
-// Unlit Forward Default Vertex Shader (zero DirectionalLight/Cloud/Fog/PointLight; passes HDR Color_Opacity via TEXCOORD0)
-VSOutputDefault VS_DefaultW3D(
-    VSInputDefault i,
-    uniform int    BonePerVertex,
-    uniform int    texCoordMapper0,
-    uniform int    texCoordMapper1,
-    uniform bool   applyHouseColor
-)
+VSOutputDefault VS_DefaultW3D(VSInputDefault i, uniform int BonePerVertex)
 {
     VSOutputDefault Out;
     float3 worldPos;
-    float3 worldN;
     float  boneAlpha;
-    TransformDefaultVertex(i, BonePerVertex, true, worldPos, worldN, boneAlpha);
+    TransformDefaultPosition(i, BonePerVertex, worldPos, boneAlpha);
 
-    float4 clipPos = mul(float4(worldPos, 1.0), ViewProjection);
-    Out.Position = clipPos;
+    float4 worldPos4 = float4(worldPos, 1.0);
+    Out.Position     = mul(worldPos4, ViewProjection);
+    Out.WorldPE      = worldPos - EyePosition;
 
     // House color tint & pulse modulation
     float3 vtxRgb = i.color0.rgb;
-    if (applyHouseColor)
+    if (HasRecolorColors && UseRecolorColors)
     {
-        vtxRgb *= lerp(RecolorColor, float3(1.0, 1.0, 1.0), DEFAULTW3D_RECOLOR_DESAT);
+        vtxRgb = dot(vtxRgb, COMMON_LUMA_WEIGHT) * lerp(RecolorColor, float3(1.0, 1.0, 1.0), DEFAULTW3D_RECOLOR_DESAT);
         if (HouseColorPulse)
         {
             vtxRgb *= (sin(Time * DEFAULTW3D_PULSE_FREQ) + DEFAULTW3D_PULSE_BIAS);
         }
     }
 
-    // Merge ColorEmissive * EmissiveHDRMultipler + ColorDiffuse (drops ColorSpecular & AmbientLightColor * ColorAmbient)
-    float3 unlitColor = (ColorEmissive * EmissiveHDRMultipler + ColorDiffuse) * vtxRgb;
-    float  baseAlpha  = OpacityOverride * i.color0.a * boneAlpha;
-    Out.Color_Opacity = float4(unlitColor, baseAlpha);              // Passed via TEXCOORD0 so HDR values > 1.0 are NOT clamped
+    // Route boneAlpha to RGB in Additive mode (matching official DefaultW3D.fxh), else to Alpha
+    float outAlpha = Opacity * OpacityOverride * i.color0.a;
+    if (BlendMode == DEFAULTW3D_BLEND_ADDITIVE)
+    {
+        vtxRgb *= boneAlpha;
+    }
+    else
+    {
+        outAlpha *= boneAlpha;
+    }
 
-    // Signed Fresnel factor for basicw3dMASK-style EdgeFadeOut (smooth zero-crossing across low-poly silhouettes)
-    float3 worldEyeDir  = normalize(EyePosition - worldPos);
-    float  edgeSharp    = abs(EdgeFadeOut);
-    Out.SignedFresnel   = (edgeSharp > DEFAULTW3D_EDGE_MIN_SHARPNESS) ? (dot(worldEyeDir, worldN) / edgeSharp) : (1.0);
+    // Pre-multiply colors in VS so PS only adds lighting directly
+    float3 emissiveAmb    = (ColorEmissive * EmissiveHDRMultipler + AmbientLightColor * ColorAmbient) * vtxRgb;
+    Out.EmissiveAmb_Alpha = float4(emissiveAmb, outAlpha);
+    Out.DiffTint          = ColorDiffuse * vtxRgb;
 
     // Primary UV0 mapping (Direct / ScaleMove / Video)
     float2 uv0 = i.texcoord0.xy;
-    if (texCoordMapper0 == UVMAP_SCALEMOVE)
+    if (TexCoordMapper_0 == UVMAP_SCALEMOVE)
     {
         uv0 = uv0 * TexCoordTransform_0.xy + Time * TexCoordTransform_0.zw;
     }
-    else if (texCoordMapper0 == UVMAP_VIDEO)
+    else if (TexCoordMapper_0 == UVMAP_VIDEO)
     {
         uv0 += CalculateVideoTextureOffset(TextureAnimation_FPS_NumPerRow_LastFrame_FrameOffset_0);
     }
 
     // Secondary UV1 mapping (optional UseWorldCords + Direct / ScaleMove)
     float2 uv1 = (UseWorldCords) ? (worldPos.xy) : (i.texcoord1.xy);
-    if (texCoordMapper1 == UVMAP_SCALEMOVE)
+    if (TexCoordMapper_1 == UVMAP_SCALEMOVE)
     {
         uv1 = uv1 * TexCoordTransform_1.xy + Time * TexCoordTransform_1.zw;
     }
-
     Out.BaseAndSecUV = float4(uv0, uv1);
+
+#if !defined(DEFAULTW3D_NO_CAST_SHADOWS)
+    float3 cloudSrgb    = tex2Dlod(CloudTextureSampler, float4(GetCloudUV(worldPos4), 0.0, 0.0)).rgb;
+    float  cloudLuma    = dot(cloudSrgb * cloudSrgb, COMMON_LUMA_WEIGHT);
+    float4 shadowClip   = mul(worldPos4, ShadowMapWorldToShadow);
+    Out.ShadowUVZ_Cloud = float4(shadowClip.xyz / shadowClip.w, cloudLuma);
+#endif
     return Out;
 }
 
@@ -331,13 +388,12 @@ VSOutputDefaultShadow VS_DefaultShadow(VSInputDefault i, uniform int BonePerVert
     }
 
     float3 worldPos;
-    float3 dummyN;
     float  boneAlpha;
-    TransformDefaultVertex(i, BonePerVertex, false, worldPos, dummyN, boneAlpha);
+    TransformDefaultPosition(i, BonePerVertex, worldPos, boneAlpha);
 
     float4 clipPos = mul(float4(worldPos, 1.0), ViewProjection);
-    float2 uv0             = i.texcoord0.xy * TexCoordTransform_0.xy + Time * TexCoordTransform_0.zw;
-    uv0                   += CalculateVideoTextureOffset(TextureAnimation_FPS_NumPerRow_LastFrame_FrameOffset_0);
+    float2 uv0     = i.texcoord0.xy * TexCoordTransform_0.xy + Time * TexCoordTransform_0.zw;
+    uv0           += CalculateVideoTextureOffset(TextureAnimation_FPS_NumPerRow_LastFrame_FrameOffset_0);
 
     Out.Position = clipPos;
     Out.BaseUV   = uv0;
@@ -348,77 +404,157 @@ VSOutputDefaultShadow VS_DefaultShadow(VSInputDefault i, uniform int BonePerVert
 #endif
 
 // ============================================================================
-// Pixel Shaders (Unlit Multi-Texture Forward, Shadow/Depth)
+// Pixel Shaders (PS Flat Facet Normal, R.L Specular, Cloud+PCF, Emissive Fast Path)
 // ============================================================================
 
-// Unlit Forward Pixel Shader (NumTextures 0/1/2, SecondaryTextureBlendMode 0..3, signed EdgeFadeOut, PS clip)
-float4 PS_DefaultW3D(
-    VSOutputDefault i,
-    uniform int     numTextures,
-    uniform int     secondaryBlendMode,
-    uniform bool    enableAlphaTest
-) : COLOR
+// Evaluates signed EdgeFadeOut from camera-facing flat normal and viewDir
+float EvaluateDefaultEdgeFade(float3 flatN, float3 viewDir)
 {
-    float4 color = i.Color_Opacity;
-
-    // Signed EdgeFadeOut modulation (matches basicw3dMASK.fx: EdgeFadeOut < 0 keeps edge opaque; >= 0 fades edge out)
     float edgeAlpha = (EdgeFadeOut < 0.0) ? (1.0) : (0.0);
-    float fresnel   = smoothstep(0.0, 1.0, abs(i.SignedFresnel));
-    float edgeFade  = (abs(EdgeFadeOut) > DEFAULTW3D_EDGE_MIN_SHARPNESS) ? (lerp(edgeAlpha, Opacity, fresnel)) : (Opacity);
-    if (BlendMode == DEFAULTW3D_BLEND_ADDITIVE)
+    float edgeSharp = abs(EdgeFadeOut);
+    float fresnel   = smoothstep(0.0, 1.0, abs(dot(viewDir, flatN)) / edgeSharp);
+    return lerp(edgeAlpha, 1.0, fresnel);
+}
+
+// Applies official DefaultW3D specular/texture mixing order and PS AlphaTest clip
+void ApplyDefaultW3DTexturesAndClip(inout float4 color, float3 specColor, float4 baseAndSecUV, uniform int numTextures)
+{
+    if ((numTextures < 2) || (SecondaryTextureBlendMode != SECTEX_SPECULARALPHA))
     {
-        color.rgb *= edgeFade;                                      // Additive mode modulates RGB emission by EdgeFadeOut/Opacity
-    }
-    else
-    {
-        color.a *= edgeFade;                                        // Opaque/Alpha modes modulate output alpha
+        color.rgb += specColor;
     }
 
-    // Primary texture (Gamma 2.0 linearization)
     if (numTextures >= 1)
     {
-        float4 tex0 = tex2D(Texture_0Sampler, i.BaseAndSecUV.xy);
-        tex0.rgb   *= tex0.rgb;                                     // Convert Texture_0 sRGB to linear space
+        float4 tex0 = tex2D(Texture_0Sampler, baseAndSecUV.xy);
+        tex0.rgb   *= tex0.rgb;                                     // Gamma 2.0 linearization
         color      *= tex0;
     }
 
-    // Secondary texture blend modes (matching RA3U_Shaders/DefaultW3D.fxh:704-720)
     if (numTextures >= 2)
     {
-        float4 tex1 = tex2D(Texture_1Sampler, i.BaseAndSecUV.zw);
-        tex1.rgb   *= tex1.rgb;                                     // Convert Texture_1 sRGB to linear space
+        float4 tex1 = tex2D(Texture_1Sampler, baseAndSecUV.zw);
+        tex1.rgb   *= tex1.rgb;                                     // Gamma 2.0 linearization
 
-        if (secondaryBlendMode == SECTEX_MODULATE)
+        if (SecondaryTextureBlendMode == SECTEX_MODULATE)
         {
             color.rgb *= tex1.rgb;
         }
-        else if (secondaryBlendMode == SECTEX_MODULATE2X)
+        else if (SecondaryTextureBlendMode == SECTEX_MODULATE2X)
         {
             color.rgb *= (tex1.rgb * 2.0);
         }
-        else if (secondaryBlendMode == SECTEX_ALPHABLEND)
+        else if (SecondaryTextureBlendMode == SECTEX_ALPHABLEND)
         {
             color.rgb = lerp(color.rgb, tex1.rgb, color.a);
         }
-        else if (secondaryBlendMode == SECTEX_SPECULARALPHA)
+        else if (SecondaryTextureBlendMode == SECTEX_SPECULARALPHA)
         {
-            color.rgb = color.rgb;                                  // Unlit mode omits directional specular; keep color.rgb
+            color.rgb += specColor * color.a;
         }
     }
 
-    if (enableAlphaTest)
+    if (AlphaTestEnable)
     {
-        clip(color.a - COMMON_ALPHA_CUTOUT_REF);                // PS cutout for FP16 FrameRenderTarget compatibility
+        clip(color.a - COMMON_ALPHA_CUTOUT_REF);                    // PS cutout for FP16 FrameRenderTarget
+    }
+}
+
+#if !defined(DEFAULTW3D_NO_CAST_SHADOWS)
+// Pure Emissive + Ambient fast PS (selected when dot(64, ColorDiffuse + ColorSpecular) < 1)
+float4 PS_DefaultW3D_Emissive(VSOutputDefault i, uniform int numTextures) : COLOR
+{
+    float4 color = i.EmissiveAmb_Alpha;
+
+    if (abs(EdgeFadeOut) > DEFAULTW3D_EDGE_MIN_SHARPNESS)
+    {
+        float3 viewDir = normalize(-i.WorldPE);
+        float3 flatN   = normalize(cross(ddy(i.WorldPE), ddx(i.WorldPE)));
+        if (dot(flatN, viewDir) < 0.0)
+        {
+            flatN = -flatN;
+        }
+        float edgeFade = EvaluateDefaultEdgeFade(flatN, viewDir);
+        if (BlendMode == DEFAULTW3D_BLEND_ADDITIVE)
+        {
+            color.rgb *= edgeFade;
+        }
+        else
+        {
+            color.a *= edgeFade;
+        }
     }
 
+    ApplyDefaultW3DTexturesAndClip(color, float3(0.0, 0.0, 0.0), i.BaseAndSecUV, numTextures);
+    return float4(max(color.rgb, 0.0), saturate(color.a));
+}
+#endif
+
+// Full PS-Lit Forward Pixel Shader (ddx/ddy flat normal, R.L parabolic specular, zero PointLights, zero Shroud)
+float4 PS_DefaultW3D_Lit(VSOutputDefault i, uniform int numTextures) : COLOR
+{
+    float3 viewDir = normalize(-i.WorldPE);
+    float3 flatN   = normalize(cross(ddy(i.WorldPE), ddx(i.WorldPE)));
+    if (dot(flatN, viewDir) < 0.0)
+    {
+        flatN = -flatN;
+    }
+
+#if defined(DEFAULTW3D_NO_CAST_SHADOWS)
+    float3 sunDir   = float3(0.0, 0.0, 1.0);                        // Overhead sun, zero cloud/shadow
+    float3 sunColor = DirectionalLight[0].Color;
+#else
+    float3 sunDir    = DirectionalLight[0].Direction;
+    float  shadowVis = (HasShadow)
+                     ? TrilinearShadowPCF(
+                           ShadowMapSampler,
+                           i.ShadowUVZ_Cloud.xyz,
+                           Shadowmap_Zero_Zero_OneOverMapSize_OneOverMapSize,
+                           DEFAULTW3D_SHADOW_BIAS_OBJECT
+                       )
+                     : (1.0);
+    float3 sunColor  = DirectionalLight[0].Color * (i.ShadowUVZ_Cloud.w * shadowVis);
+#endif
+
+    float  sunNdotL   = dot(flatN, sunDir);
+    float3 accentFill = 0.5 * (
+        DirectionalLight[1].Color * (dot(flatN, DirectionalLight[1].Direction) * 0.5 + 0.5) +
+        DirectionalLight[2].Color * (dot(flatN, DirectionalLight[2].Direction) * 0.5 + 0.5)
+    );
+    float3 diffLight = sunColor * saturate(sunNdotL) + accentFill;
+
+    // Reflection-vector parabolic specular fitted to Shininess (smooth across glass edges)
+    float3 reflectDir = reflect(-viewDir, flatN);
+    float  specOOA    = max(1.0, Shininess * 0.25);
+    float  specLobe   = saturate(dot(reflectDir, sunDir) * specOOA + 1.0 - specOOA);
+    float3 specColor  = (sunNdotL > 0.0)
+                      ? (sunColor * (specLobe * specLobe) * ColorSpecular)
+                      : float3(0.0, 0.0, 0.0);
+
+    float4 color = float4(i.EmissiveAmb_Alpha.rgb + diffLight * i.DiffTint, i.EmissiveAmb_Alpha.a);
+
+    if (abs(EdgeFadeOut) > DEFAULTW3D_EDGE_MIN_SHARPNESS)
+    {
+        float edgeFade = EvaluateDefaultEdgeFade(flatN, viewDir);
+        if (BlendMode == DEFAULTW3D_BLEND_ADDITIVE)
+        {
+            color.rgb *= edgeFade;
+        }
+        else
+        {
+            color.a *= edgeFade;
+        }
+    }
+
+    ApplyDefaultW3DTexturesAndClip(color, specColor, i.BaseAndSecUV, numTextures);
     return float4(max(color.rgb, 0.0), saturate(color.a));
 }
 
 #if !defined(DEFAULTW3D_NO_CAST_SHADOWS)
 // ShadowMap / DepthMap Pixel Shader (vs_2_0 / ps_2_0)
-float4 PS_DefaultShadow(VSOutputDefaultShadow i, uniform int numTextures, uniform bool enableAlphaTest) : COLOR
+float4 PS_DefaultShadow(VSOutputDefaultShadow i, uniform int numTextures) : COLOR
 {
-    if (enableAlphaTest)
+    if (AlphaTestEnable || (BlendMode == DEFAULTW3D_BLEND_ALPHA))
     {
         float opacity = i.Opacity;
         if (numTextures >= 1)
@@ -432,57 +568,45 @@ float4 PS_DefaultShadow(VSOutputDefaultShadow i, uniform int numTextures, unifor
 #endif
 
 // ============================================================================
-// Shader Arrays & Techniques
+// Consolidated Shader Arrays & Expressions
 // ============================================================================
 
-#define VS_DW3D_BONES(m0, m1, hc) \
-    compile vs_3_0 VS_DefaultW3D(0, m0, m1, hc), \
-    compile vs_3_0 VS_DefaultW3D(1, m0, m1, hc), \
-    compile vs_3_0 VS_DefaultW3D(2, m0, m1, hc)
-
-#define VS_DW3D_MAP0(m1, hc) \
-    VS_DW3D_BONES(UVMAP_DIRECT,    m1, hc), \
-    VS_DW3D_BONES(UVMAP_SCALEMOVE, m1, hc), \
-    VS_DW3D_BONES(UVMAP_VIDEO,     m1, hc)
-
-#define VS_DW3D_MAP1(hc) \
-    VS_DW3D_MAP0(UVMAP_DIRECT,    hc), \
-    VS_DW3D_MAP0(UVMAP_SCALEMOVE, hc)
-
-VertexShader VS_DefaultW3D_Arr[36] = {
-    VS_DW3D_MAP1(false),
-    VS_DW3D_MAP1(true)
+VertexShader VS_DefaultW3D_Arr[3] = {
+    compile vs_3_0 VS_DefaultW3D(0),
+    compile vs_3_0 VS_DefaultW3D(1),
+    compile vs_3_0 VS_DefaultW3D(2)
 };
 
-#define PS_DW3D_NUMTEX(secBlend, alphaTest) \
-    compile ps_3_0 PS_DefaultW3D(0, secBlend, alphaTest), \
-    compile ps_3_0 PS_DefaultW3D(1, secBlend, alphaTest), \
-    compile ps_3_0 PS_DefaultW3D(2, secBlend, alphaTest)
-
-#define PS_DW3D_SECBLEND(alphaTest) \
-    PS_DW3D_NUMTEX(SECTEX_MODULATE,      alphaTest), \
-    PS_DW3D_NUMTEX(SECTEX_MODULATE2X,    alphaTest), \
-    PS_DW3D_NUMTEX(SECTEX_ALPHABLEND,    alphaTest), \
-    PS_DW3D_NUMTEX(SECTEX_SPECULARALPHA, alphaTest)
-
-PixelShader PS_DefaultW3D_Arr[24] = {
-    PS_DW3D_SECBLEND(false),
-    PS_DW3D_SECBLEND(true)
+#if defined(DEFAULTW3D_NO_CAST_SHADOWS)
+PixelShader PS_DefaultW3D_Arr[3] = {
+    compile ps_3_0 PS_DefaultW3D_Lit(0),
+    compile ps_3_0 PS_DefaultW3D_Lit(1),
+    compile ps_3_0 PS_DefaultW3D_Lit(2)
 };
+#else
+PixelShader PS_DefaultW3D_Arr[6] = {
+    compile ps_3_0 PS_DefaultW3D_Lit(0),
+    compile ps_3_0 PS_DefaultW3D_Lit(1),
+    compile ps_3_0 PS_DefaultW3D_Lit(2),
+    compile ps_3_0 PS_DefaultW3D_Emissive(0),
+    compile ps_3_0 PS_DefaultW3D_Emissive(1),
+    compile ps_3_0 PS_DefaultW3D_Emissive(2)
+};
+#endif
 
 int DefaultVSExpr()
 {
-    return clamp(NumJointsPerVertex, 0, 2)
-         + clamp(TexCoordMapper_0, 0, 2) * 3
-         + clamp(TexCoordMapper_1, 0, 1) * 9
-         + ((HasRecolorColors && UseRecolorColors) ? (18) : (0));
+    return clamp(NumJointsPerVertex, 0, 2);
 }
 
 int DefaultPSExpr()
 {
+#if defined(DEFAULTW3D_NO_CAST_SHADOWS)
+    return clamp(NumTextures, 0, 2);
+#else
     return clamp(NumTextures, 0, 2)
-         + clamp(SecondaryTextureBlendMode, 0, 3) * 3
-         + ((AlphaTestEnable) ? (12) : (0));
+         + ((dot(float3(64.0, 64.0, 64.0), ColorDiffuse + ColorSpecular) < 1.0) ? (3) : (0));
+#endif
 }
 
 #if !defined(DEFAULTW3D_NO_CAST_SHADOWS)
@@ -492,11 +616,9 @@ VertexShader VS_DefaultShadow_Arr[3] = {
     compile vs_2_0 VS_DefaultShadow(2)
 };
 
-PixelShader PS_DefaultShadow_Arr[4] = {
-    compile ps_2_0 PS_DefaultShadow(0, false),
-    compile ps_2_0 PS_DefaultShadow(1, false),
-    compile ps_2_0 PS_DefaultShadow(0, true),
-    compile ps_2_0 PS_DefaultShadow(1, true)
+PixelShader PS_DefaultShadow_Arr[2] = {
+    compile ps_2_0 PS_DefaultShadow(0),
+    compile ps_2_0 PS_DefaultShadow(1)
 };
 
 int ShadowVSExpr()
@@ -506,34 +628,72 @@ int ShadowVSExpr()
 
 int ShadowPSExpr()
 {
-    return clamp(NumTextures, 0, 1)
-         + ((AlphaTestEnable || (BlendMode == DEFAULTW3D_BLEND_ALPHA)) ? (2) : (0));
+    return clamp(NumTextures, 0, 1);
 }
 #endif
 
-// 0-Pass Skip technique for G-Buffer override (zero G-Buffer MRT pollution)
-technique Skip
-{
-}
+// ============================================================================
+// Techniques (Default MUST be Index 0; Empty 0-pass GBuffer prevents pollution)
+// ============================================================================
 
 technique Default
 {
     pass P0
+    <
+        string ExpressionEvaluator = "DefaultW3D";
+    >
     {
         VertexShader     = VS_DefaultW3D_Arr[ DefaultVSExpr() ];
         PixelShader      = PS_DefaultW3D_Arr[ DefaultPSExpr() ];
         ZEnable          = true;
         ZFunc            = 4;
-        ZWriteEnable     = (DepthWriteEnable);
-        CullMode         = (CullingEnable ? 2 : 1);
         AlphaTestEnable  = false;
-        // OpacityOverride is in the engine's D3DXCreateEffectEx skip list: it must never appear in pass state expressions or preshaders (fails to load with D3DERR_INVALIDCALL).
-        AlphaBlendEnable = (BlendMode != 0);
-        SrcBlend         = (BlendMode == 2 ? 2 : 5); // 2=ONE, 5=SRCALPHA
-        DestBlend        = (BlendMode == 2 ? 2 : 6);                             // 2=ONE, 6=INVSRCALPHA
         ColorWriteEnable = 15;
         StencilEnable    = false;
     }
+}
+
+// Empty 0-pass GBuffer: DefaultW3D never writes to G-Buffer MRTs
+technique GBuffer
+{
+}
+
+technique LightPass
+{
+    pass P0
+    <
+        string ExpressionEvaluator = "DefaultW3D";
+    >
+    {
+        VertexShader     = VS_DefaultW3D_Arr[ DefaultVSExpr() ];
+        PixelShader      = PS_DefaultW3D_Arr[ DefaultPSExpr() ];
+        ZEnable          = true;
+        ZFunc            = 4;
+        AlphaTestEnable  = false;
+        ColorWriteEnable = 15;
+        StencilEnable    = false;
+    }
+}
+
+technique PropEmissive
+{
+    pass P0
+    <
+        string ExpressionEvaluator = "DefaultW3D";
+    >
+    {
+        VertexShader     = VS_DefaultW3D_Arr[ DefaultVSExpr() ];
+        PixelShader      = PS_DefaultW3D_Arr[ DefaultPSExpr() ];
+        ZEnable          = true;
+        ZFunc            = 4;
+        AlphaTestEnable  = false;
+        ColorWriteEnable = 15;
+        StencilEnable    = false;
+    }
+}
+
+technique Skip
+{
 }
 
 #if !defined(DEFAULTW3D_NO_CAST_SHADOWS)

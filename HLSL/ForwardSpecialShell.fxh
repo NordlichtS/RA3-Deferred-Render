@@ -4,15 +4,18 @@ ForwardSpecialShell.fxh — Pure Forward Translucent Special Shell Family
 
 - Purpose:
   Unified pure-forward translucent shell shaders excluded from G-Buffer:
-  1) SHELL_MODE_FORMATION_PREVIEW (StaticSort1, 0 textures, 0 vertex normals, WIREFRAME + SOLID + _CreateDepthMap)
+  1) SHELL_MODE_FORMATION_PREVIEW (StaticSort1, 0 textures, 0 vertex normals, relative-world 3D oblique grid + scanline, no faction color, _CreateDepthMap)
   2) SHELL_MODE_CHRONO_RIFT       (StaticSort2, 0 textures, 0 vertex normals, POINT + SOLID + _CreateDepthMap)
-  3) SHELL_MODE_HOLOGRAPHIC       (StaticSort3, Texture_0 + WorldN SignedFresnel, WIREFRAME + SOLID)
+  3) SHELL_MODE_HOLOGRAPHIC       (StaticSort3, 0 textures, 0 vertex normals, relative-world 3D oblique grid + slow scroll + faction color)
 - Completed:
-  * Consolidated all 5 forward special shell .FX files and removed ShroudTexture sampling.
+  * Split PS_HoloGrid (scroll + faction color) and PS_FormationPreview (scanline + cheap edge CA).
+  * Tuned HOLO_GRID_SCROLL_SPEED = 4.0, HOLO_FRESNEL_POWER = 2.0, HOLO_MIN_FLOOR = 1/64, HOLO_BRIGHTNESS = 0.5.
+  * Relative-world-space object center from World[3] (0-bone) or WorldBones[1].xyz (skinned).
 - Planned:
-  * Calibrate linear HDR brightness against PostFX_Bloom in-game.
+  * Calibrate linear HDR brightness, Fresnel power, and CA strength against PostFX_Bloom in-game.
 - Caveats:
-  * Always reset FillMode = SOLID on P1 after P0 WIREFRAME/POINT to prevent D3D9 state leak.
+  * Callers MUST define SHELL_MODE_* and SHELL_RENDER_BIN before #include (plus SHELL_SUPPORT_2BONE for 2-bone meshes and FORBID_FACTION_COLOR for FormationPreview).
+  * Always reset FillMode = SOLID on P1 after P0 POINT (ChronoRift) to prevent D3D9 state leak.
   * Skip-list constants (OpacityOverride etc.) must not be used in pass states/preshaders.
 ============================================================================ */
 
@@ -22,18 +25,6 @@ ForwardSpecialShell.fxh — Pure Forward Translucent Special Shell Family
 #define SPECIAL_SAS_HEADER
 #include "COMMON.FXH"
 #include "DeferredUtil.fxh"
-
-#ifndef SHELL_MAX_BONES
-#define SHELL_MAX_BONES 2
-#endif
-
-#if defined(SHELL_MODE_FORMATION_PREVIEW)
-    #define SHELL_RENDER_BIN "StaticSort1"
-#elif defined(SHELL_MODE_CHRONO_RIFT)
-    #define SHELL_RENDER_BIN "StaticSort2"
-#else
-    #define SHELL_RENDER_BIN "StaticSort3"
-#endif
 
 int _SasGlobal : SasGlobal
 <
@@ -45,23 +36,10 @@ int _SasGlobal : SasGlobal
 > = 0;
 
 // ============================================================================
-// Mode-Specific Constants, Parameters & Samplers (Zero Shroud)
+// Mode-Specific Constants (Zero Shroud)
 // ============================================================================
 
-#if defined(SHELL_MODE_FORMATION_PREVIEW)
-
-static const float3 FPREV_WIRE_COLOR        = float3(0.05, 1.0, 0.25);
-static const float3 FPREV_SHELL_COLOR       = float3(0.05, 0.85, 0.20);
-static const float  FPREV_SHELL_CORE_ALPHA  = 0.125;
-static const float  FPREV_SHELL_RIM_ALPHA   = 0.5;
-
-float EdgeFadeOut      < string UIName = "Edge Fade Out";   string UIWidget = "Spinner"; float UIMin = -1.0; float UIMax = 1.0; > = -0.5;
-float Opacity          < string UIName = "Opacity";         string UIWidget = "Slider";  float UIMin =  0.0; float UIMax = 1.0; > =  1.0;
-bool  DepthWriteEnable < string UIName = "Depth Write Enable"; > = false;
-bool  CullingEnable    < string UIName = "Culling Enable"; >     = true;
-int   BlendMode        < string UIName = "Blend mode (0: opaque, 1: alpha, 2: additive)"; int UIMin = 0; int UIMax = 2; > = 1;
-
-#elif defined(SHELL_MODE_CHRONO_RIFT)
+#if defined(SHELL_MODE_CHRONO_RIFT)
 
 static const float  CHRONO_POINT_SIZE        = 3.0;
 static const float  CHRONO_SPARK_SPEED       = 1.25;
@@ -72,31 +50,22 @@ static const float3 CHRONO_SHELL_TINT_WEIGHT = float3(0.5, 0.75, 1.0);
 static const float  CHRONO_FACET_BASE        = 0.375;
 static const float  CHRONO_FACET_RIM_GAIN    = 1.375;
 
-#else // SHELL_MODE_HOLOGRAPHIC
+#else // SHELL_MODE_HOLOGRAPHIC || SHELL_MODE_FORMATION_PREVIEW
 
-static const float  HOLO_EDGE_MIN_SHARPNESS  = 1.0 / 128.0;
-static const float  HOLO_GRID_FREQ           = 0.25;
-static const float  HOLO_GRID_WIDTH          = 0.0625;
-static const float  HOLO_BASE_FILL           = 0.125;
-static const float  HOLO_RIM_BOOST           = 1.5;
-static const float  HOLO_GRID_BOOST          = 1.25;
-static const float  HOLO_CENTER_OPACITY      = 0.375;
+// Shared holographic grid & brightness parameters
+static const float  HOLO_GRID_INV_PERIOD     = 1.0 / 4.0;   // 4 world units per cubic cell
+static const float  HOLO_GRID_Z_SCALE        = 1.5;         // Match vertical proportion to 45-degree oblique XY
+static const float  HOLO_GRID_SCROLL_SPEED   = 4.0;         // Upward (+Z) grid scroll speed in world units/sec
+static const int    HOLO_FRESNEL_POWER       = 2;         // Fresnel falloff exponent (1 = sin^2, 2 = sin^4; higher = clearer center)
+static const float  HOLO_MIN_FLOOR           = 0 ;  // Minimum face-on block brightness (0 = fully transparent straight-on)
+static const float  HOLO_BRIGHTNESS          = 1 ;         // Overall additive emissive multiplier
 
-float3 ColorDiffuse     < string UIName = "Diffuse Material Color";  string UIWidget = "Color"; > = float3(1.0, 1.0, 1.0);
-float3 ColorSpecular    < string UIName = "Specular Material Color"; string UIWidget = "Color"; > = float3(0.0, 0.0, 0.0);
-float  Shininess        < string UIName = "Specular Shininess";      string UIWidget = "Slider"; float UIMax = 100.0; > = 1.0;
-float3 ColorEmissive    < string UIName = "Emissive Material Color"; string UIWidget = "Color"; > = float3(0.0, 0.0, 0.0);
-float  EdgeFadeOut      < string UIName = "Edge Fade Out";           string UIWidget = "Spinner"; float UIMin = -1.0; float UIMax = 1.0; > = -0.5;
-bool   DepthWriteEnable < string UIName = "Depth Write Enable"; > = true;
-bool   AlphaTestEnable  < string UIName = "Alpha Test Enable"; >  = false;
-bool   CullingEnable    < string UIName = "Culling Enable"; >     = true;
-int    BlendMode        < string UIName = "Blend mode (0: opaque, 1: alpha, 2: additive)"; int UIMin = 0; int UIMax = 2; > = 1;
-
-texture Texture_0 < string UIName = "Base Texture"; >;
-sampler2D Texture_0Sampler < string Texture = "Texture_0"; > = sampler_state
-{
-    Texture = <Texture_0>; MinFilter = 2; MagFilter = 2; MipFilter = 2; MipMapLodBias = -1.0; AddressU = 1; AddressV = 1;
-};
+// Formation preview scanline & edge chromatic aberration parameters
+static const float  FPREV_SCAN_INV_PERIOD    = 1.0 / 32.0;  // Large vertical scanline interval (32 world units)
+static const float  FPREV_SCAN_SPEED         = 1.5;         // Fast upward (+Z) scanline speed (cycles/sec)
+static const float  FPREV_SCAN_SHARPNESS     = 8.0;         // Scanline sharpening slope (1/8 period bright band)
+static const float  FPREV_SCAN_BOOST         = 0.75;        // Scanline brightness boost
+static const float  FPREV_CA_STRENGTH        = 4.0;         // Edge R/B chromatic aberration strength (0 = pure white)
 
 #endif
 
@@ -107,35 +76,32 @@ sampler2D Texture_0Sampler < string Texture = "Texture_0"; > = sampler_state
 struct VSInputShell
 {
     float4 position0    : POSITION0;
-#if (SHELL_MAX_BONES >= 2)
+#if defined(SHELL_SUPPORT_2BONE)
     float4 position1    : POSITION1;
     float4 blendweight  : BLENDWEIGHT;
 #endif
-#if defined(SHELL_MODE_HOLOGRAPHIC)
-    float4 normal0      : NORMAL0;
-    #if (SHELL_MAX_BONES >= 2)
-    float4 normal1      : NORMAL1;
-    #endif
-    float4 texcoord0    : TEXCOORD0;
-#endif
-    int4   blendindices : BLENDINDICES;
+    float4 blendindices : BLENDINDICES;
     float4 color0       : COLOR0;
 };
 
+#if defined(SHELL_MODE_CHRONO_RIFT)
 struct VSOutputShell
 {
-    float4 Position      : POSITION;
-    float3 WorldPE       : TEXCOORD0;
-#if defined(SHELL_MODE_HOLOGRAPHIC)
-    float2 TexCoord0     : TEXCOORD1;
-    float3 WorldPos      : TEXCOORD2;
-    float  SignedFresnel : TEXCOORD3;
-#elif defined(SHELL_MODE_CHRONO_RIFT)
-    float3 WorldPos      : TEXCOORD1;
-    float  PointSize     : PSIZE;
-#endif
-    float  Opacity       : TEXCOORD4;
+    float4 Position  : POSITION;
+    float3 WorldPE   : TEXCOORD0;
+    float3 WorldPos  : TEXCOORD1;
+    float  PointSize : PSIZE;
+    float  Opacity   : TEXCOORD4;
 };
+#else // SHELL_MODE_HOLOGRAPHIC || SHELL_MODE_FORMATION_PREVIEW
+struct VSOutputHoloGrid
+{
+    float4 Position    : POSITION;
+    float3 WorldPE     : TEXCOORD0;
+    float3 RelWorldPos : TEXCOORD1;
+    float  Opacity     : TEXCOORD2;
+};
+#endif
 
 struct VSOutputShellDepth
 {
@@ -144,40 +110,35 @@ struct VSOutputShellDepth
     float  Opacity  : TEXCOORD1;
 };
 
-// Transforms shell vertex position, optional normal (Holographic only), and bone opacity
+// Transforms shell vertex position, relative-world offset from object center, and bone opacity
 void TransformShellVertex(
     VSInputShell i,
     uniform int  BonePerVertex,
     out float3   outWorldPos,
-    out float3   outWorldN,
+    out float3   outRelWorldPos,
     out float    outBoneAlpha
 )
 {
-    outWorldN    = float3(0.0, 0.0, 1.0);
     outBoneAlpha = 1.0;
 
     if (BonePerVertex == 0)
     {
-        outWorldPos = mul(float4(i.position0.xyz, 1.0), World).xyz;
-#if defined(SHELL_MODE_HOLOGRAPHIC)
-        outWorldN   = mul(i.normal0.xyz, (float3x3)World);
-#endif
+        outRelWorldPos = mul(i.position0.xyz, (float3x3)World);
+        outWorldPos    = outRelWorldPos + World[3];                     // Object center at World[3]
     }
     else if (BonePerVertex == 1)
     {
-        int    boneIdx  = i.blendindices.x * 2;
+        int    boneIdx  = (int)floor(i.blendindices.x) * 2;
         float4 boneQuat = WorldBones[boneIdx];
         float4 boneOff  = WorldBones[boneIdx + 1];
         outWorldPos     = QuaternionRotateVector(boneQuat, i.position0.xyz) + boneOff.xyz;
+        outRelWorldPos  = outWorldPos - WorldBones[1].xyz;              // Object center at bone 0 displacement
         outBoneAlpha    = boneOff.w;
-#if defined(SHELL_MODE_HOLOGRAPHIC)
-        outWorldN       = QuaternionRotateVector(boneQuat, i.normal0.xyz);
-#endif
     }
-#if (SHELL_MAX_BONES >= 2)
+#if defined(SHELL_SUPPORT_2BONE)
     else
     {
-        int2   boneIdx = i.blendindices.xy * 2;
+        int2   boneIdx = (int2)floor(i.blendindices.xy) * 2;
         float4 q0      = WorldBones[boneIdx.x];
         float4 off0    = WorldBones[boneIdx.x + 1];
         float4 q1      = WorldBones[boneIdx.y];
@@ -185,50 +146,55 @@ void TransformShellVertex(
         float3 wp0     = QuaternionRotateVector(q0, i.position0.xyz) + off0.xyz;
         float3 wp1     = QuaternionRotateVector(q1, i.position1.xyz) + off1.xyz;
         outWorldPos    = wp0 * i.blendweight.x + wp1 * i.blendweight.y;
+        outRelWorldPos = outWorldPos - WorldBones[1].xyz;               // Object center at bone 0 displacement
         outBoneAlpha   = off0.w * i.blendweight.x + off1.w * i.blendweight.y;
-    #if defined(SHELL_MODE_HOLOGRAPHIC)
-        float3 wn0     = QuaternionRotateVector(q0, i.normal0.xyz);
-        float3 wn1     = QuaternionRotateVector(q1, i.normal1.xyz);
-        outWorldN      = wn0 * i.blendweight.x + wn1 * i.blendweight.y;
-    #endif
     }
 #endif
 }
 
+#if defined(SHELL_MODE_CHRONO_RIFT)
 VSOutputShell VS_Shell(VSInputShell i, uniform int BonePerVertex)
 {
     VSOutputShell Out;
     float3 worldPos;
-    float3 worldN;
+    float3 dummyRelPos;
     float  boneAlpha;
-    TransformShellVertex(i, BonePerVertex, worldPos, worldN, boneAlpha);
+    TransformShellVertex(i, BonePerVertex, worldPos, dummyRelPos, boneAlpha);
 
-    Out.Position = mul(float4(worldPos, 1.0), ViewProjection);
-    Out.WorldPE  = worldPos - EyePosition;
-    Out.Opacity  = i.color0.a * boneAlpha * OpacityOverride;
-#if defined(SHELL_MODE_HOLOGRAPHIC)
-    float3 viewDir    = normalize(-Out.WorldPE);
-    float  sharpness  = max(abs(EdgeFadeOut), HOLO_EDGE_MIN_SHARPNESS);
-    Out.TexCoord0     = i.texcoord0.xy;
-    Out.WorldPos      = worldPos;
-    Out.SignedFresnel = dot(viewDir, normalize(worldN)) / sharpness;
-#elif defined(SHELL_MODE_CHRONO_RIFT)
+    Out.Position  = mul(float4(worldPos, 1), ViewProjection);
+    Out.WorldPE   = worldPos - EyePosition;
     Out.WorldPos  = worldPos;
     Out.PointSize = CHRONO_POINT_SIZE;
-#endif
+    Out.Opacity   = i.color0.a * boneAlpha * OpacityOverride;
     return Out;
 }
+#else // SHELL_MODE_HOLOGRAPHIC || SHELL_MODE_FORMATION_PREVIEW
+VSOutputHoloGrid VS_HoloGrid(VSInputShell i, uniform int BonePerVertex)
+{
+    VSOutputHoloGrid Out;
+    float3 worldPos;
+    float3 relWorldPos;
+    float  boneAlpha;
+    TransformShellVertex(i, BonePerVertex, worldPos, relWorldPos, boneAlpha);
+
+    Out.Position    = mul(float4(worldPos, 1), ViewProjection);
+    Out.WorldPE     = worldPos - EyePosition;
+    Out.RelWorldPos = relWorldPos;
+    Out.Opacity     = boneAlpha * OpacityOverride;
+    return Out;
+}
+#endif
 
 #if defined(SHELL_MODE_FORMATION_PREVIEW) || defined(SHELL_MODE_CHRONO_RIFT)
 VSOutputShellDepth VS_ShellDepth(VSInputShell i, uniform int BonePerVertex)
 {
     VSOutputShellDepth Out;
     float3 worldPos;
-    float3 dummyN;
+    float3 dummyRelPos;
     float  boneAlpha;
-    TransformShellVertex(i, BonePerVertex, worldPos, dummyN, boneAlpha);
+    TransformShellVertex(i, BonePerVertex, worldPos, dummyRelPos, boneAlpha);
 
-    float4 clipPos = mul(float4(worldPos, 1.0), ViewProjection);
+    float4 clipPos = mul(float4(worldPos, 1), ViewProjection);
     Out.Position   = clipPos;
     Out.ClipZW     = clipPos.zw;
     Out.Opacity    = i.color0.a * boneAlpha * OpacityOverride;
@@ -246,17 +212,7 @@ float4 PS_ShellDepth(VSOutputShellDepth i) : COLOR
 // Mode-Specific Pixel Shaders (Zero Shroud)
 // ============================================================================
 
-#if defined(SHELL_MODE_FORMATION_PREVIEW)
-
-float4 PS_ShellPass1(VSOutputShell i) : COLOR
-{
-    clip(i.Opacity - COMMON_ALPHA_CUTOUT_REF);
-    float fresnel = GetFacetFresnelCheap(i.WorldPE);
-    float alpha   = lerp(FPREV_SHELL_CORE_ALPHA, FPREV_SHELL_RIM_ALPHA, fresnel) * i.Opacity * Opacity;
-    return float4(FPREV_SHELL_COLOR, saturate(alpha));
-}
-
-#elif defined(SHELL_MODE_CHRONO_RIFT)
+#if defined(SHELL_MODE_CHRONO_RIFT)
 
 float3 GetChronoFactionColorLinear()
 {
@@ -267,10 +223,10 @@ float3 GetChronoFactionColorLinear()
 float4 PS_ShellPass0(VSOutputShell i) : COLOR
 {
     clip(i.Opacity - COMMON_ALPHA_CUTOUT_REF);
-    float3 cell  = floor((i.WorldPos + float3(0.0, 0.0, -Time * CHRONO_SPARK_SPEED)) * CHRONO_SPARK_CELL_SIZE);
+    float3 cell  = floor((i.WorldPos + float3(0, 0, -Time * CHRONO_SPARK_SPEED)) * CHRONO_SPARK_CELL_SIZE);
     float  spark = frac(sin(dot(cell, float3(12.9898, 78.233, 37.719))) * 43758.5453);
-    float  gate  = (spark > 0.625) ? (spark) : (0.0);
-    return float4(GetChronoFactionColorLinear() * (gate * CHRONO_SPARK_GAIN * i.Opacity), 1.0);
+    float  gate  = (spark > 0.625) ? (spark) : (0);
+    return float4(GetChronoFactionColorLinear() * (gate * CHRONO_SPARK_GAIN * i.Opacity), 1);
 }
 
 float4 PS_ShellPass1(VSOutputShell i) : COLOR
@@ -279,36 +235,61 @@ float4 PS_ShellPass1(VSOutputShell i) : COLOR
     float  fresnel    = GetFacetFresnelCheap(i.WorldPE);
     float3 shellColor = GetChronoFactionColorLinear() * CHRONO_SHELL_TINT_WEIGHT;
     float  intensity  = (CHRONO_FACET_BASE + fresnel * CHRONO_FACET_RIM_GAIN) * i.Opacity;
-    return float4(shellColor * intensity, 1.0);
+    return float4(shellColor * intensity, 1);
+}
+
+#else // SHELL_MODE_HOLOGRAPHIC || SHELL_MODE_FORMATION_PREVIEW
+
+// Evaluates 3D oblique cubic grid mask in relative world space (1 at block center, 0 on seams)
+float EvaluateHoloGridMask(float3 gridCoord)
+{
+    gridCoord.xy = mul(gridCoord.xy, float2x2(1, -1, 1, 1));        // 45-degree oblique rotation
+    gridCoord.z *= HOLO_GRID_Z_SCALE;                               // Match vertical proportion to oblique XY
+    gridCoord    = frac(gridCoord * HOLO_GRID_INV_PERIOD) * 2 - 1;
+    gridCoord   *= gridCoord;
+    return (1 - max(gridCoord.z, max(gridCoord.x, gridCoord.y)));
+}
+
+#if defined(SHELL_MODE_FORMATION_PREVIEW)
+
+float4 PS_FormationPreview(VSOutputHoloGrid i) : COLOR
+{
+    // Relative-world 3D oblique grid (no vertical scroll) + facet Fresnel
+    float blockMask = EvaluateHoloGridMask(i.RelWorldPos);
+    float fresnel   = pow(GetFacetFresnelCheap(i.WorldPE), HOLO_FRESNEL_POWER);
+    float intensity = min(blockMask, fresnel);
+
+    // Fast large-interval upward vertical scanline (no pow)
+    float scanPhase = frac(i.RelWorldPos.z * FPREV_SCAN_INV_PERIOD - Time * FPREV_SCAN_SPEED);
+    float scanLine  = saturate(scanPhase * FPREV_SCAN_SHARPNESS - (FPREV_SCAN_SHARPNESS - 1.0));
+    intensity      += scanLine * blockMask * FPREV_SCAN_BOOST;
+
+    // Cheap edge chromatic aberration: R/B shift along screen-X intensity slope, pure white at center
+    float  caShift  = ddx(intensity) * fresnel * FPREV_CA_STRENGTH;
+    float3 caTint   = max(float3(1 + caShift, 1, 1 - caShift), 0);
+
+    float finalLum  = max(intensity, HOLO_MIN_FLOOR * blockMask) * HOLO_BRIGHTNESS * i.Opacity;
+    return float4(caTint * finalLum, 1);
 }
 
 #else // SHELL_MODE_HOLOGRAPHIC
 
-float4 PS_ShellPass1(VSOutputShell i, uniform bool enableAlphaTest) : COLOR
+float4 PS_HoloGrid(VSOutputHoloGrid i) : COLOR
 {
-    float4 tex = tex2D(Texture_0Sampler, i.TexCoord0);
-    if (enableAlphaTest)
-    {
-        clip(tex.a * i.Opacity - COMMON_ALPHA_CUTOUT_REF);
-    }
+    // Relative-world 3D oblique grid with upward (+Z) scroll + facet Fresnel
+    float3 gridCoord = i.RelWorldPos;
+    gridCoord.z     -= Time * HOLO_GRID_SCROLL_SPEED;
+    float blockMask  = EvaluateHoloGridMask(gridCoord);
+    float fresnel    = pow(GetFacetFresnelCheap(i.WorldPE), HOLO_FRESNEL_POWER);
+    float intensity  = max(min(blockMask, fresnel), HOLO_MIN_FLOOR * blockMask) * HOLO_BRIGHTNESS;
 
-    tex.rgb *= tex.rgb;
-    float3 gridDist     = abs(frac(i.WorldPos * HOLO_GRID_FREQ) - 0.5);
-    float  gridMin      = min(gridDist.x, min(gridDist.y, gridDist.z));
-    float  gridLine     = 1.0 - smoothstep(0.0, HOLO_GRID_WIDTH, gridMin);
-    float  edgeAlpha    = (EdgeFadeOut < 0.0) ? (1.0) : (0.0);
-    float  fresnel      = smoothstep(0.0, 1.0, abs(i.SignedFresnel));
-    float  rimFactor    = 1.0 - fresnel;
-    float3 factionColor = (HasRecolorColors) ? (RecolorColor) : (float3(0.1, 1.0, 0.1));
-    float3 shellColor   = tex.rgb + factionColor * (HOLO_BASE_FILL + rimFactor * HOLO_RIM_BOOST + gridLine * HOLO_GRID_BOOST);
-
-    float alpha = lerp(edgeAlpha, HOLO_CENTER_OPACITY, fresnel) * i.Opacity;
-    if (BlendMode == 1)
-    {
-        alpha *= tex.a;
-    }
-    return float4(max(shellColor, 0.0), saturate(alpha));
+    // Faction tint (Gamma 2.0 sRGB -> Linear HDR)
+    float3 rawColor  = GetFactionColorSafe();
+    float3 baseColor = rawColor * rawColor;
+    return float4(baseColor * intensity * i.Opacity, 1);
 }
+
+#endif
 
 #endif
 
@@ -318,54 +299,60 @@ float4 PS_ShellPass1(VSOutputShell i, uniform bool enableAlphaTest) : COLOR
 
 int Shell_VSchooserExpr()
 {
-    return clamp(NumJointsPerVertex, 0, SHELL_MAX_BONES);
+#if defined(SHELL_SUPPORT_2BONE)
+    return clamp(NumJointsPerVertex, 0, 2);
+#else
+    return clamp(NumJointsPerVertex, 0, 1);
+#endif
 }
 
-#if (SHELL_MAX_BONES >= 2)
-VertexShader VS_Shell_Arr[3] = { compile vs_3_0 VS_Shell(0), compile vs_3_0 VS_Shell(1), compile vs_3_0 VS_Shell(2) };
-    #if defined(SHELL_MODE_FORMATION_PREVIEW) || defined(SHELL_MODE_CHRONO_RIFT)
+#if defined(SHELL_SUPPORT_2BONE)
+    #if defined(SHELL_MODE_CHRONO_RIFT)
+VertexShader VS_Shell_Arr[3]      = { compile vs_3_0 VS_Shell(0), compile vs_3_0 VS_Shell(1), compile vs_3_0 VS_Shell(2) };
 VertexShader VS_ShellDepth_Arr[3] = { compile vs_2_0 VS_ShellDepth(0), compile vs_2_0 VS_ShellDepth(1), compile vs_2_0 VS_ShellDepth(2) };
+    #else
+VertexShader VS_HoloGrid_Arr[3]   = { compile vs_3_0 VS_HoloGrid(0), compile vs_3_0 VS_HoloGrid(1), compile vs_3_0 VS_HoloGrid(2) };
+        #if defined(SHELL_MODE_FORMATION_PREVIEW)
+VertexShader VS_ShellDepth_Arr[3] = { compile vs_2_0 VS_ShellDepth(0), compile vs_2_0 VS_ShellDepth(1), compile vs_2_0 VS_ShellDepth(2) };
+        #endif
     #endif
 #else
-VertexShader VS_Shell_Arr[2] = { compile vs_3_0 VS_Shell(0), compile vs_3_0 VS_Shell(1) };
-    #if defined(SHELL_MODE_FORMATION_PREVIEW) || defined(SHELL_MODE_CHRONO_RIFT)
+    #if defined(SHELL_MODE_CHRONO_RIFT)
+VertexShader VS_Shell_Arr[2]      = { compile vs_3_0 VS_Shell(0), compile vs_3_0 VS_Shell(1) };
 VertexShader VS_ShellDepth_Arr[2] = { compile vs_2_0 VS_ShellDepth(0), compile vs_2_0 VS_ShellDepth(1) };
+    #else
+VertexShader VS_HoloGrid_Arr[2]   = { compile vs_3_0 VS_HoloGrid(0), compile vs_3_0 VS_HoloGrid(1) };
+        #if defined(SHELL_MODE_FORMATION_PREVIEW)
+VertexShader VS_ShellDepth_Arr[2] = { compile vs_2_0 VS_ShellDepth(0), compile vs_2_0 VS_ShellDepth(1) };
+        #endif
     #endif
-#endif
-
-#if defined(SHELL_MODE_HOLOGRAPHIC)
-int Shell_AlphaTestExpr()
-{
-    return (AlphaTestEnable) ? (1) : (0);
-}
-PixelShader PS_HoloPass1_Arr[2] = { compile ps_3_0 PS_ShellPass1(false), compile ps_3_0 PS_ShellPass1(true) };
 #endif
 
 technique Default
 {
     pass P0
     {
-        VertexShader     = VS_Shell_Arr[ Shell_VSchooserExpr() ];
 #if defined(SHELL_MODE_CHRONO_RIFT)
+        VertexShader     = VS_Shell_Arr[ Shell_VSchooserExpr() ];
         PixelShader      = compile ps_3_0 PS_ShellPass0();
         FillMode         = POINT;
         ZEnable          = true; ZFunc = 4; ZWriteEnable = false; CullMode = 1;
         AlphaTestEnable  = false; AlphaBlendEnable = true; SrcBlend = 2; DestBlend = 2;
         ColorWriteEnable = 15; StencilEnable = false;
 #elif defined(SHELL_MODE_FORMATION_PREVIEW)
-        // Pure-shader SOLID shell (no FillMode = WIREFRAME to eliminate D3D9 state leak)
-        PixelShader      = compile ps_3_0 PS_ShellPass1();
+        VertexShader     = VS_HoloGrid_Arr[ Shell_VSchooserExpr() ];
+        PixelShader      = compile ps_3_0 PS_FormationPreview();
         FillMode         = SOLID;
-        ZEnable          = true; ZFunc = 4; ZWriteEnable = (DepthWriteEnable); CullMode = (CullingEnable ? 2 : 1);
-        AlphaTestEnable  = false; AlphaBlendEnable = true; SrcBlend = 5; DestBlend = 6;
-        ColorWriteEnable = 15; StencilEnable = false;
-#else
-        // Pure-shader SOLID 3D grid + SignedFresnel (no FillMode = WIREFRAME to eliminate D3D9 state leak)
-        PixelShader      = PS_HoloPass1_Arr[ Shell_AlphaTestExpr() ];
+        ZEnable          = true; ZFunc = 2; ZWriteEnable = false; CullMode = 2; // ZFunc = 2 (LESS, no equal)
+        AlphaTestEnable  = false; AlphaBlendEnable = true; SrcBlend = 2; DestBlend = 2; // ONE + ONE additive
+        ColorWriteEnable = 7; StencilEnable = false;
+#else // SHELL_MODE_HOLOGRAPHIC
+        VertexShader     = VS_HoloGrid_Arr[ Shell_VSchooserExpr() ];
+        PixelShader      = compile ps_3_0 PS_HoloGrid();
         FillMode         = SOLID;
-        ZEnable          = true; ZFunc = 4; ZWriteEnable = false; CullMode = (CullingEnable ? 2 : 1);
-        AlphaTestEnable  = false; AlphaBlendEnable = true; SrcBlend = 5; DestBlend = (BlendMode == 2 ? 2 : 6);
-        ColorWriteEnable = 15; StencilEnable = false;
+        ZEnable          = true; ZFunc = 2; ZWriteEnable = false; CullMode = 2; // ZFunc = 2 (LESS, no equal)
+        AlphaTestEnable  = false; AlphaBlendEnable = true; SrcBlend = 2; DestBlend = 2; // ONE + ONE additive
+        ColorWriteEnable = 7; StencilEnable = false;
 #endif
     }
 
@@ -395,12 +382,7 @@ technique _CreateDepthMap
         VertexShader     = VS_ShellDepth_Arr[ Shell_VSchooserExpr() ];
         PixelShader      = compile ps_2_0 PS_ShellDepth();
         FillMode         = SOLID;
-        ZEnable          = true; ZFunc = 4;
-    #if defined(SHELL_MODE_CHRONO_RIFT)
-        ZWriteEnable     = false; CullMode = 2;
-    #else
-        ZWriteEnable     = (DepthWriteEnable); CullMode = (CullingEnable ? 2 : 1);
-    #endif
+        ZEnable          = true; ZFunc = 4; ZWriteEnable = false; CullMode = 2;
         AlphaTestEnable  = false; AlphaBlendEnable = false; ColorWriteEnable = 15;
         StencilEnable    = false;
     }
