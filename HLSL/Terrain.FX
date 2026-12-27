@@ -19,7 +19,7 @@ Terrain.FX — Direct World-Space Terrain, Road, Scorch & Pseudo-Tiled PointLigh
     BaseSamplerWrappedSampler, NormalSamplerClampedSampler, NormalSamplerWrappedSampler,
     MacroSamplerSampler, ShroudSamplerSampler, CloudSamplerSampler) for C++ binding.
   * Terrain uses 8-bit UNORM normal maps: DO NOT apply 5-bit DXT deadzone compensation.
-  * RoadMRT/ScorchMRT use ColorWriteEnable=7; subsequent passes must restore =15.
+  * RoadMRT/ScorchMRT use ColorWriteEnable=7 and ColorWriteEnable1=7; subsequent passes must restore =15.
 ============================================================================ */
 
 #define SPECIAL_SAS_HEADER
@@ -38,8 +38,14 @@ int _SasGlobal : SasGlobal
 // ============================================================================
 
 static const float TERRAIN_RT0_SCALE_SRGB       = 0.5;              // 0.5x sRGB scaling for 4x linear [0, 4] RT0 encoding (0 PS sqrt)
-static const float TERRAIN_MAX_ROUGHNESS        = 15.0 / 16.0;      // Maximum perceptual roughness for matte terrain (specMask = 0)
+static const float TERRAIN_MAX_ROUGHNESS        = 1 ;      // Maximum linear roughness for matte terrain (specMask = 0)
+static const float TERRAIN_PLIGHT_HALF_FADE_THRESHOLD = 1.0 / 64.0; // Grazing fade guard on |L + V|^2 for N.H specular
 static const float TERRAIN_SHADOW_CASTER_Z_BIAS = 4.0;              // Test offset: lowers terrain shadow caster Z vs slope self-shadow noise
+static const float TERRAIN_MinRoughness_Dark   = 0.375;
+static const float TERRAIN_MinRoughness_Bright = 0.125;
+static const float TERRAIN_BumpScale           = 1.5;
+
+
 
 struct GBufferMRTOut
 {
@@ -58,7 +64,7 @@ struct GBufferMRTBlendOut
 
 float2 EncodeOctahedronNormal(float3 normal)
 {
-    float invL1Norm  = 1.0 / dot(abs(normal), float3(1.0, 1.0, 1.0));
+    float invL1Norm  = 1.0 / dot(abs(normal), float3(1, 1, 1));
     float foldAmount = max(-normal.z, 0.0);
     float2 foldOffset = float2(
         (normal.x >= 0.0) ? (foldAmount) : (-foldAmount),
@@ -261,8 +267,8 @@ sampler2D NormalSamplerClampedSampler
     Texture       = <NormalSamplerClamped>;
     MinFilter     = 2;
     MagFilter     = 2;
-    MipFilter     = 2;
-    MipMapLodBias = -1;
+    MipFilter     = 3;//2
+    //MipMapLodBias = -0.5;
     AddressU      = 3;
     AddressV      = 3;
 };
@@ -280,8 +286,8 @@ sampler2D NormalSamplerWrappedSampler
     Texture       = <NormalSamplerWrapped>;
     MinFilter     = 2;
     MagFilter     = 2;
-    MipFilter     = 2;
-    MipMapLodBias = -1; // -0.5
+    MipFilter     = 3;//2
+    //MipMapLodBias = -0.5; // 
     AddressU      = 1;
     AddressV      = 1;
 };
@@ -419,7 +425,7 @@ VSOutputDefault VS_Default(
     }
 
     o.BaseTexCoord_BlendWeight      = float4(BaseTexCoord, 0.0, 0.0);
-    o.BlendTex1Coord_BlendTex2Coord = float4(0.0, 0.0, 0.0, 0.0);
+    o.BlendTex1Coord_BlendTex2Coord = float4(0, 0, 0, 0);
 
     o.ShroudCloudUV.xy = (worldPosition.xy + Shroud.ScaleUV_OffsetUV.zw) * Shroud.ScaleUV_OffsetUV.xy;
     float4 multipliedCloudUV = worldPosition.xyzz * Cloud.WorldPositionMultiplier_XYZZ;
@@ -459,7 +465,7 @@ VSOutputDefault VS_TerrainTile(
     Out = VS_Default(
         Position,
         Normal,
-        float4(1.0, 1.0, 1.0, 1.0),
+        float4(1, 1, 1, 1),
         BaseTexCoord,
         Tangent,
         Binormal,
@@ -523,9 +529,7 @@ void SampleTerrainGBufferSurface(
     out float         outOpacity
 )
 {
-    const float MinRoughness_Dark   = 5.0 / 16.0;
-    const float MinRoughness_Bright = 0.125;
-    const float BumpScale           = 1.5;
+
 
     // Compute camera-facing geometric flat normal outside dynamic branches for steep-cliff correction
     float3 flatN = normalize(cross(ddx(i.WorldPE), ddy(i.WorldPE)));
@@ -598,7 +602,7 @@ void SampleTerrainGBufferSurface(
         normalmap = normal_specular.xy * 2.0 - 1.0;
     }
 
-    outWorldNormal = i.WorldN + (normalmap.x * i.WorldB + normalmap.y * i.WorldT) * BumpScale; // EncodeOctahedronNormal handles L1 norm
+    outWorldNormal = i.WorldN + (normalmap.x * i.WorldB + normalmap.y * i.WorldT) * TERRAIN_BumpScale; // EncodeOctahedronNormal handles L1 norm
 
     // Replace steep-cliff interpolated normal with flat face normal (ignores normal map)
     if ((i.WorldN.z > TERRAIN_CLIFF_INTERP_Z_MIN) && (flatN.z < TERRAIN_CLIFF_FLAT_Z_MAX))
@@ -606,13 +610,12 @@ void SampleTerrainGBufferSurface(
         outWorldNormal = flatN;
     }
 
-    float macroLuma    = dot(macroColor, macroColor);
-    float minRoughness = lerp(MinRoughness_Dark, MinRoughness_Bright, macroLuma);
+    float macroLuma    = saturate(dot(macroColor, macroColor) * (1.0 / 3.0));
+    float minRoughness = lerp(TERRAIN_MinRoughness_Dark, TERRAIN_MinRoughness_Bright, macroLuma);
     float clampedSpec  = saturate(specMask);
-    outSpecularity     = saturate(specMask * 0.5);                  // Halve UNORM specMask so rt1.r = 0.5 decodes to peak = 1.0
+    outSpecularity     = clampedSpec * 0.5;                         // Halve UNORM specMask so rt1.r = 0.5 decodes to peak = 1.0
     outPseudoMetalness = 0.0;
     outRoughness       = lerp(TERRAIN_MAX_ROUGHNESS, minRoughness, clampedSpec);
-    outRoughness      *= outRoughness;                              // Store linear roughness in G-Buffer RT1.b
 }
 
 GBufferMRTOut PS_GBuffer4MRT(
@@ -635,9 +638,7 @@ GBufferMRTOut PS_GBuffer4MRT(
         baseColorSrgb, worldNormal, specularity, pseudoMetalness, roughness, opacity
     );
 
-    float pseudoStencil = (renderingMode == RenderingMode_TerrainTile)
-        ? (EncodeGBufferMatID(COMMON_MATID_TERRAIN))
-        : (opacity);
+    float pseudoStencil = EncodeGBufferMatID(COMMON_MATID_TERRAIN);
     float ndcDepth = i.ClipZW.x / i.ClipZW.y;
 
     return EncodeGBufferStandard(
@@ -845,6 +846,7 @@ technique TerrainTileMRT
         AlphaTestEnable  = false;
         AlphaBlendEnable = false;
         ColorWriteEnable = 15;
+        ColorWriteEnable1 = 15;
         StencilEnable    = false;
     }
 }
@@ -866,6 +868,7 @@ technique RoadMRT
         DestBlend        = 6;
         DepthBias        = (-32.0 / 65536.0f);
         ColorWriteEnable = 7;
+        ColorWriteEnable1 = 7;
         StencilEnable    = false;
     }
 }
@@ -887,6 +890,7 @@ technique ScorchMRT
         DestBlend        = 6;
         DepthBias        = (-16.0 / 65536.0f);
         ColorWriteEnable = 7;
+        ColorWriteEnable1 = 7;
         StencilEnable    = false;
     }
 }
@@ -943,14 +947,12 @@ float4 PS_TerrainPointLightMRT(VSOutputTerrainPointLight In, float2 vpos : VPOS)
     float  linearRoughness     = (rt1.b * 255.0 + 1.0) / 256.0;     // Non-zero linear roughness in [1/256, 1.0]
     float3 diffuseAlbedo       = baseColorLinear * (1.0 - metalness); // Energy-conserving diffuse albedo
     float3 viewDir             = normalize(-worldPosRelEye);        // Surface-to-camera direction
-    float  nDotV               = saturate(dot(worldNormal, viewDir));
-    float3 reflectDir          = 2.0 * nDotV * worldNormal - viewDir; // View reflection direction
     float  specOOA             = 1.0 / (linearRoughness * linearRoughness); // Parabolic cosine fit slope 1 / alpha^2
     float  oneMinusSpecOOA     = 1.0 - specOOA;                     // Hoisted MAD bias for parabolic specular lobe
 
-    // Accumulate up to 8 chunk-local PointLights (diffuse + zero-Fresnel specular irradiance)
-    float3 plDiffLight = float3(0.0, 0.0, 0.0);
-    float3 plSpecLight = float3(0.0, 0.0, 0.0);
+    // Accumulate up to 8 chunk-local PointLights (diffuse + zero-Fresnel N.H specular irradiance)
+    float3 plDiffLight = float3(0, 0, 0);
+    float3 plSpecLight = float3(0, 0, 0);
     int    lightCount  = min(8, NumPointLights);
     for (int itpl = 0; itpl < lightCount; itpl++)
     {
@@ -972,13 +974,17 @@ float4 PS_TerrainPointLightMRT(VSOutputTerrainPointLight In, float2 vpos : VPOS)
             continue;                                               // Skip back-facing pixels
         }
 
-        float  plLobe     = saturate(dot(reflectDir, plDir) * specOOA + oneMinusSpecOOA); // Parabolic specular lobe
+        float3 halfRaw    = plDir + viewDir;                                                // Unnormalized point-light halfway vector
+        float  halfLenSq  = max(dot(halfRaw, halfRaw), TERRAIN_PLIGHT_HALF_FADE_THRESHOLD); // Grazing guard & zero-div safety
+        float3 halfVec    = halfRaw * rsqrt(halfLenSq);                                     // Safe normalized half-vector H
+        float  dotNH      = saturate(dot(worldNormal, halfVec));                            // One-sided N.H cosine
+        float  plLobe     = saturate(dotNH * specOOA + oneMinusSpecOOA);                    // Parabolic N.H specular lobe
         float  plRem      = 1.0 - plDist;                           // Remaining normalized distance to outer boundary
         float  decay      = pow(plRem, 3.0) * (1.0 + 3.0 * plDist); // Asymmetric quartic Hermite: (1-d)^3 * (1+3d)
         float3 plAtten    = plColor * decay;                        // Distance-attenuated incident light color
 
         plDiffLight      += plAtten * plTilt;                       // Diffuse irradiance weighted by Lambert
-        plSpecLight      += plAtten * (plLobe * plLobe);            // Distance-attenuated squared specular lobe (gated by plTilt > 0)
+        plSpecLight      += plAtten * (plLobe * plLobe * plLobe);   // Cubic N.H tail matching EvaluateParabolicSunSpec
     }
 
     // Combine diffuse and specular contributions once outside the loop
