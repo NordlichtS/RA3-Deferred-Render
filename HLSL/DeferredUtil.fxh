@@ -10,7 +10,7 @@ DeferredUtil.fxh — Shared Pure Math, G-Buffer Packing & Optional PointLight[8]
   * Zero-sampler baseline: ShroudTexture is NEVER declared or sampled here.
   * Opt-in #ifdef DEFERRED_NEED_GBUFFER_READ guards FrameBufferSize & GBuffer0..2.
 - Planned:
-  * Add community PBR material decode helpers when MatID == 6 is introduced.
+  * Add community PBR material decode helpers when MatID == 3 is introduced.
 - Caveats:
   * Callers defining SPECIAL_SAS_HEADER must still #include "COMMON.FXH" first (or define it before this header).
   * Max #include depth across the repo remains <= 2.
@@ -27,7 +27,7 @@ DeferredUtil.fxh — Shared Pure Math, G-Buffer Packing & Optional PointLight[8]
 
 static const float GBUFFER_RT0_ALBEDO_DECODE_SCALE = 2.0 * 255.0 / 256.0; // UNORM-aligned 2x sRGB decode scale (128/255 -> 1.0)
 static const float OBJ_FACTION_MASK_THRESHOLD    = 0.0625;           // Dyadic 1/16 DXT noise floor for SpecMap.b faction mask
-static const float OBJ_FACTION_COLOR_BOOST       = 1.1;              // Faction tint boost factor in Gamma 2.0 sRGB albedo
+static const float OBJ_FACTION_COLOR_BOOST       = 1.2;              // Faction tint boost factor in Gamma 2.0 sRGB albedo
 static const float OBJ_BUMP_SCALE                = 2.0;              // Tangent-space XY normal map scale (implicit Z = 1.0)
 static const float OBJ_PLIGHT_HDR_MAX            = 256.0;             // Safe FP16 upper bound for LightPass / forward fallback
 static const float DEFERRED_OCT_EPSILON          = 1.0 / 65536.0;    // Dyadic 2^-16 guard against zero L1-norm division
@@ -59,7 +59,7 @@ float2 DecodeNormalMapXY(float2 encodedXY)
 // Encodes World Space normal into [-1, +1]^2 octahedron coordinates (Cigolle et al. 2014)
 float2 EncodeOctahedronNormal(float3 normal)
 {
-    float  invL1Norm  = 1.0 / max(dot(abs(normal), float3(1.0, 1.0, 1.0)), DEFERRED_OCT_EPSILON); // Parallel L1 reciprocal
+    float  invL1Norm  = 1.0 / max(dot(abs(normal), float3(1, 1, 1)), DEFERRED_OCT_EPSILON); // Parallel L1 reciprocal
     float  foldAmount = max(-normal.z, 0.0);                         // Non-zero only on lower hemisphere (z < 0)
     float2 foldOffset = float2(                                      // Fold lower hemisphere quadrants across diagonal edges
         (normal.x >= 0.0) ? (foldAmount) : (-foldAmount),
@@ -89,6 +89,13 @@ float ComputeBayer4x4(float2 vpos)
     return dot(bits, float4(8.0, 4.0, 2.0, 1.0) / 16.0) + (0.5 / 16.0); // Center threshold in [1/32, 31/32]
 }
 
+// Computes canonical 2x2 ordered Bayer dither threshold in {1/8, 3/8, 5/8, 7/8}
+float ComputeBayer2x2(float2 vpos)
+{
+    float2 b = step(0.25, frac(vpos * 0.5));                         // Bit 0 of integer VPOS.xy (0 or 1)
+    return (abs(b.x - b.y) * 2.0 + b.y) * 0.25 + 0.125;
+}
+
 // Computes cheap zero-rsqrt facet Fresnel sin^2(theta)/(1 + cos^2(theta)) from screen derivatives
 float GetFacetFresnelCheap(float3 worldPE)
 {
@@ -97,23 +104,23 @@ float GetFacetFresnelCheap(float3 worldPE)
     float3 ddyV        = ddy(worldPE);                               // Screen-Y position derivative along surface
     float  surfScaleSq = dot(ddxV, ddxV) + dot(ddyV, ddyV);          // Squared surface area scale per pixel
     float2 gradV2      = float2(ddx(v2), ddy(v2));                   // Screen-space gradient of squared distance
-    return saturate(dot(gradV2, gradV2) / (4.0 * v2 * surfScaleSq)); // 0 face-on -> ~1 grazing (0 rsqrt)
+    return saturate(dot(gradV2, gradV2) / (4.0 * v2 * surfScaleSq)); // 0 face-on -> ~1 grazing (no rsqrt)
 }
 
 // Computes Gamma 2.0 sRGB albedo with denoised faction tinting (zero PS squaring)
 float3 ComputeBaseColorSrgbSmoothMask(float3 diffuseSample, float3 factionColor, float factionMask, float maskThreshold)
 {
     float cleanMask = saturate((factionMask - maskThreshold) / (1.0 - maskThreshold)); // Suppress DXT noise floor
-    return diffuseSample * lerp(float3(1.0, 1.0, 1.0), factionColor, cleanMask);
+    return diffuseSample * lerp(1, factionColor, cleanMask);
 }
 
 // Returns active faction tint color or neutral white when FORBID_FACTION_COLOR is set
 float3 GetFactionColorSafe()
 {
 #ifdef FORBID_FACTION_COLOR
-    return float3(1.0, 1.0, 1.0);
+    return float3(1, 1, 1);
 #else
-    return (HasRecolorColors) ? (RecolorColor) : (float3(1.0, 1.0, 1.0));
+    return (HasRecolorColors) ? (RecolorColor) : (float3(1, 1, 1));
 #endif
 }
 
@@ -209,7 +216,7 @@ float4 EvaluateDeferredForwardMinimalPS(float3 baseColorSrgb, float3 worldPE, fl
 // Evaluates flat-normal diffuse forward shading for WaterReflection (zero emissive, zero Shroud sampling)
 float4 EvaluateDeferredForwardMinimalPS(float3 baseColorSrgb, float3 worldPE, float alpha)
 {
-    return EvaluateDeferredForwardMinimalPS(baseColorSrgb, worldPE, alpha, float3(0.0, 0.0, 0.0));
+    return EvaluateDeferredForwardMinimalPS(baseColorSrgb, worldPE, alpha, float3(0, 0, 0));
 }
 
 // ============================================================================
@@ -281,7 +288,7 @@ float3 EvaluateDeferredPointLightsFromGBuffer(
 {
     if (NumPointLights <= 0)
     {
-        return float3(0.0, 0.0, 0.0);
+        return float3(0, 0, 0);
     }
 
     float3 baseColorLinear = DecodeGBufferAlbedoLinear(rt0);         // Decode 2x UNORM-aligned Gamma 2.0 albedo
@@ -297,8 +304,8 @@ float3 EvaluateDeferredPointLightsFromGBuffer(
     float  oneMinusSpecOOA  = 1.0 - specOOA;                          // Hoisted MAD bias for parabolic specular lobe
     float3 worldPos         = worldPE + EyePosition;
 
-    float3 plDiffLight = float3(0.0, 0.0, 0.0);
-    float3 plSpecLight = float3(0.0, 0.0, 0.0);
+    float3 plDiffLight = float3(0, 0, 0);
+    float3 plSpecLight = float3(0, 0, 0);
     int    lightCount  = min(8, NumPointLights);
     for (int itpl = 0; itpl < lightCount; itpl++)
     {
@@ -337,7 +344,7 @@ float3 EvaluateDeferredPointLights(float2 uv, float3 worldPE)
 {
     if (NumPointLights <= 0)
     {
-        return float3(0.0, 0.0, 0.0);
+        return float3(0, 0, 0);
     }
 
     float4 rt0         = tex2Dlod(GBuffer0Sampler, float4(uv, 0.0, 0.0));

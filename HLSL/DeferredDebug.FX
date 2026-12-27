@@ -11,7 +11,7 @@ DeferredDebug.FX — Standalone 4-Quadrant G-Buffer Inspector
 - Completed:
   * Extracted debug preview into standalone FX so DeferredSunAmbient.FX stays clean.
 - Planned:
-  * Add optional MatID == 6 community PBR channel breakdown when introduced.
+  * Add optional MatID == 3 community PBR channel breakdown when introduced.
 - Caveats:
   * Invoked via SCRAPE renderfullquad; zero ShroudTexture sampling.
 ============================================================================ */

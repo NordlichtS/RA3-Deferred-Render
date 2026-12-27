@@ -27,31 +27,30 @@ DeferredTree.fxh — Foliage Family (Tree.FX + TreeSway.FX; Always G-Buffer, Zer
 // Family Constants & Material Parameters
 // ============================================================================
 
-static const float TREE_BASIC_SHININESS_MAX = 100.0;                // Max vanilla BasicW3D shininess
-static const float TREE_BASIC_ROUGHNESS_MAX = 1.0;                  // Tree.FX perceptual roughness at Shininess = 0
-static const float TREE_BASIC_ROUGHNESS_MIN = 0.25;                 // Tree.FX perceptual roughness at Shininess = 100
-static const float TREE_BASIC_SPEC_SCALE    = 0.5;                  // Tree.FX ColorSpecular luma -> RT1.r scale
+static const float TREE_BASIC_SHININESS_MAX = 64.0;                 // Reference Blinn-Phong shininess ceiling
+static const float TREE_BASIC_ROUGHNESS_MIN = 0.2;                  // Linear roughness at Shininess >= 64 (~sqrt(3/64))
 static const float TREE_SWAY_SPECULARITY    = 0.125;                // TreeSway foliage default RT1.r specularity
 static const float TREE_SWAY_ROUGHNESS      = 0.75;                 // TreeSway foliage default RT1.b perceptual roughness
 
 // Maps global Tree.FX ColorSpecular & Shininess to G-Buffer RT1 (specularity, linearRoughness)
 float2 MapTreeBasicMaterialToGBuffer(float3 colorSpecular, float shininess)
 {
-    float specularity         = saturate(dot(colorSpecular, COMMON_LUMA_WEIGHT) * TREE_BASIC_SPEC_SCALE);
-    float perceptualRoughness = lerp(TREE_BASIC_ROUGHNESS_MAX, TREE_BASIC_ROUGHNESS_MIN, sqrt(saturate(shininess / TREE_BASIC_SHININESS_MAX)));
-    float linearRoughness     = perceptualRoughness * perceptualRoughness;
+    float specLuma        = saturate(dot(colorSpecular, COMMON_LUMA_WEIGHT));
+    float specularity     = lerp(specLuma, 1.0, specLuma) * 0.5;
+    float shineNorm       = saturate(shininess * (1.0 / TREE_BASIC_SHININESS_MAX));
+    float linearRoughness = lerp(1.0, TREE_BASIC_ROUGHNESS_MIN, lerp(shineNorm, 1.0, shineNorm));
     return float2(specularity, linearRoughness);
 }
 
 #if defined(TREE_MODE_SWAY)
 
-float4 DiffuseColor < string UIName = "Diffuse Color"; string UIWidget = "Color"; > = float4(1.0, 1.0, 1.0, 1.0);
-bool   SwayEnable   < string UIName = "Enable Sway"; > = true;
-float  Amp1         < string UIName = "Sway Amplitude"; > = 1.0;
-float  Freq1        < string UIName = "Sway Frequency"; > = 10.0;
-float  Phase1       < string UIName = "Sway Phase Speed"; > = 1.0;
+float4 DiffuseColor < string UIName = "DiffuseColor"; string UIWidget = "Color"; > = float4(1, 1, 1, 1);
+bool   SwayEnable   < string UIName = "SwayEnable"; > = true;
+float  Amp1         < string UIName = "Amp1(Sway Amplitude)"; > = 1.0;
+float  Freq1        < string UIName = "Freq1(Sway Frequency)"; > = 10.0;
+float  Phase1       < string UIName = "Phase1(Sway Phase Speed)"; > = 1.0;
 
-texture DiffuseTexture < string UIName = "Diffuse Texture"; >;
+texture DiffuseTexture < string UIName = "DiffuseTexture"; >;
 sampler2D DiffuseTextureSampler < string Texture = "DiffuseTexture"; > = sampler_state
 {
     Texture       = <DiffuseTexture>;
@@ -65,11 +64,11 @@ sampler2D DiffuseTextureSampler < string Texture = "DiffuseTexture"; > = sampler
 
 #else // TREE_MODE_BASIC
 
-float3 ColorDiffuse  < string UIName = "Diffuse Material Color";  string UIWidget = "Color"; > = float3(1.0, 1.0, 1.0);
-float3 ColorSpecular < string UIName = "Specular Material Color"; string UIWidget = "Color"; > = float3(0.0, 0.0, 0.0);
-float  Shininess     < string UIName = "Specular Shininess"; string UIWidget = "Slider"; float UIMax = 100.0; > = 1.0;
+float3 ColorDiffuse  < string UIName = "ColorDiffuse";  string UIWidget = "Color"; > = float3(1, 1, 1);
+float3 ColorSpecular < string UIName = "ColorSpecular"; string UIWidget = "Color"; > = float3(0, 0, 0);
+float  Shininess     < string UIName = "Shininess"; string UIWidget = "Slider"; float UIMax = 100.0; > = 1.0;
 
-texture Texture_0 < string UIName = "Base Texture"; >;
+texture Texture_0 < string UIName = "Texture_0"; >;
 sampler2D Texture_0Sampler < string Texture = "Texture_0"; > = sampler_state
 {
     Texture       = <Texture_0>;
@@ -261,10 +260,11 @@ VSOutputTreeShadow VS_TreeShadow(VSInputTree i, uniform int BonePerVertex)
 
 float4 PS_TreeDefault(VSOutputTreeForward i) : COLOR
 {
+    float3 baseSrgb = 0;
 #if defined(TREE_MODE_SWAY)
-    float3 baseSrgb = tex2D(DiffuseTextureSampler, i.TexCoord0).rgb * DiffuseColor.rgb;
+    baseSrgb = tex2D(DiffuseTextureSampler, i.TexCoord0).rgb * DiffuseColor.rgb;
 #else
-    float3 baseSrgb = tex2D(Texture_0Sampler, i.TexCoord0).rgb * ColorDiffuse;
+    baseSrgb = tex2D(Texture_0Sampler, i.TexCoord0).rgb * ColorDiffuse;
 #endif
     return EvaluateDeferredForwardMinimalPS(baseSrgb, i.WorldPE, OpacityOverride);
 }
@@ -293,10 +293,11 @@ GBufferMRTOut PS_TreeGBuffer(VSOutputTreeGBuffer i)
 
 float4 PS_TreeShadow(VSOutputTreeShadow i) : COLOR
 {
+    float alpha = 0;
 #if defined(TREE_MODE_SWAY)
-    float alpha = tex2D(DiffuseTextureSampler, i.TexCoord0).a * i.Opacity;
+    alpha = tex2D(DiffuseTextureSampler, i.TexCoord0).a * i.Opacity;
 #else
-    float alpha = tex2D(Texture_0Sampler, i.TexCoord0).a * i.Opacity;
+    alpha = tex2D(Texture_0Sampler, i.TexCoord0).a * i.Opacity;
 #endif
     clip(alpha - COMMON_ALPHA_CUTOUT_REF);
     return (i.ClipZW.x / i.ClipZW.y);
@@ -366,12 +367,17 @@ technique GBuffer
         AlphaTestEnable  = false;
         AlphaBlendEnable = false;
         ColorWriteEnable = 15;
+        ColorWriteEnable1 = 15;
         // StencilEnable intentionally omitted: C++ renderUnits/renderProps resets StencilEnable=0
     }
 }
 
 // Empty 0-pass LightPass: foliage receives local PointLights via TerrainPointLightMRT (Stencil bit 2 == 0)
 technique LightPass
+{
+}
+
+technique PropEmissive
 {
 }
 

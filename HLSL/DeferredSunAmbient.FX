@@ -15,7 +15,7 @@ DeferredSunAmbient.FX — LinearizeDepth, PBR/IBL Sun+Ambient Composite & Stenci
     swapped ground/object shadow biases (0.5 vs 1.25), aligned TrilinearShadowPCF with FXFXH,
   * Added 4 lighting category multipliers, modularized helper functions, and optional
     ENV_CUSTOM cubemap environment reflection (Lanyi.EnvironmentTexture sampler always kept).
-  * Routed envF0 to baseColorLinear * metalness for COMMON_MATID_COMMUNITY_PBR (MatID == 6).
+  * Routed envF0 to baseColorLinear * metalness for COMMON_MATID_COMMUNITY_PBR (MatID == 3).
   * Switched direct sun parabolic specular from R·L to per-pixel explicit N·H
     (rsqrt(halfLenSq + 1e-8) + saturate(dot(N, H))) with tunable
     DEFERRED_SUN_HALF_FADE_THRESHOLD = 1.0 / 64.0 grazing fade.
@@ -24,6 +24,10 @@ DeferredSunAmbient.FX — LinearizeDepth, PBR/IBL Sun+Ambient Composite & Stenci
     Fresnel, and sun half-vector L+V; guarded ComputeReflectionCloudUV R.z & branch with
     DEFERRED_CLOUD_MIN_RZ; clamped EvaluateHorizonBlend sharpness >= 0.5; added ShadowMapSampler
     BorderColor 0xFFFFFFFF; replaced pow(x, 3) with explicit x * x * x.
+  * Clipped only MatID == COMMON_MATID_SKY so unexpected non-zero IDs shade instead of exposing sky;
+    gated shadowed sun-aligned accent-light darkening behind #ifdef SHADOW_DARKEN_ENV (reusing
+    sunSpecLobe, floor remains AmbientLightColor) and applied ground/BasicW3D-neutral exclusion to
+    both ENV_CUSTOM cubemap and dynamic reflection cloud paths independently.
 - Planned:
   * Tune roughness/metalness/horizon blur constants after live in-game verification.
 - Caveats:
@@ -32,8 +36,10 @@ DeferredSunAmbient.FX — LinearizeDepth, PBR/IBL Sun+Ambient Composite & Stenci
 ============================================================================ */
 
 // #define ENV_CUSTOM
+// #define SHADOW_DARKEN_ENV
 #define SPECIAL_SAS_HEADER
 #define FORBID_FACTION_COLOR
+
 #include "COMMON.FXH"
 
 int _SasGlobal : SasGlobal
@@ -66,7 +72,7 @@ static const float DEFERRED_UNORM_DECODE_GAIN    = 2.0 * (255.0 / 256.0); // Res
 static const float DEFERRED_SHADOW_DEPTH_SCALE   = 255.0;                 // Depth contrast multiplier matching FXFXH TrilinearShadowPCF
 static const float DEFERRED_SHADOW_BIAS_GROUND   = 0.5;                   // PCF start bias for ground MatID (caster already lowered)
 static const float DEFERRED_SHADOW_BIAS_OBJECT   = 1.25;                  // PCF start bias for non-ground objects (prevents self-shadowing)
-static const float DEFERRED_HORIZON_BLUR_SCALE   = 1.0;                   // Calibrated procedural horizon transition scale
+static const float DEFERRED_HORIZON_BLUR_SCALE   = 1.0;                   // Calibrated procedural horizon transition scale, BIGGER = BLUR
 static const float DEFERRED_CLOUD_ALTITUDE       = 1024.0;                // Fixed world Z altitude of dynamic reflection cloud plane
 static const float DEFERRED_CLOUD_MIN_RZ         = 0.125;                 // Minimum reflection Z for cloud projection & fade-out floor
 static const float DEFERRED_CLOUD_MIP_BIAS       = 2.5;                   // Log2 mip bias on perceptual roughness (<= ~0.177 -> 0, 1.0 -> 2.5)
@@ -77,11 +83,11 @@ static const float DEFERRED_HDR_CLAMP_MAX        = 128.0;                  // Sa
 static const float DEFERRED_SPEC_DECODE_CURVE    = 0.25;                   // 0 square, 1 cubic, 0.5 in between
 
 // Lighting category style multipliers (applied before final summation)
-static const float DEFERRED_MULT_SUN_DIFFUSE     = 0.9;
-static const float DEFERRED_MULT_SUN_SPEC        = 1.4;
-static const float DEFERRED_MULT_IRRADIANCE      = 0.6;
-static const float DEFERRED_MULT_SKYBOX          = 1.0;
-static const float DEFERRED_SUN_HALF_FADE_THRESHOLD = 1.0 / 64.0;          // Soft grazing fade threshold on |L + V|^2 (theta_LV > ~172.8 deg)
+static const float DEFERRED_MULT_SUN_DIFFUSE     = 1.0;
+static const float DEFERRED_MULT_SUN_SPEC        = 1.6;
+static const float DEFERRED_MULT_IRRADIANCE      = 0.5;
+static const float DEFERRED_MULT_SKYBOX          = 0.8;
+static const float DEFERRED_SUN_HALF_FADE_THRESHOLD = 1.0 / 64.0;  // Soft grazing fade threshold on |L + V|^2 (theta_LV > ~172.8 deg)
 
 // ============================================================================
 // Inlined Math Helpers
@@ -102,7 +108,7 @@ float3 DecodeOctahedronNormal(float2 encodedOct)
 // Reconstructs linear View Space Z from hardware NDC depth [0, 1] using ProjectionInverse
 float ReconstructViewDepthFromHardwareZ(float hardwareNdcZ, float4x4 projInverse)
 {
-    float4 viewZW = mul(float4(0.0, 0.0, hardwareNdcZ, 1.0), projInverse);      // Transform NDC Z to View Space
+    float4 viewZW = mul(float4(0, 0, hardwareNdcZ, 1), projInverse);      // Transform NDC Z to View Space
     return viewZW.z / viewZW.w;
 }
 
@@ -110,10 +116,10 @@ float ReconstructViewDepthFromHardwareZ(float hardwareNdcZ, float4x4 projInverse
 float TrilinearShadowPCF(sampler2D shadowSampler, float3 shadowUV, float4 sm4, float shadowBias)
 {
     float4 samples;
-    samples.x = tex2Dlod(shadowSampler, float4(shadowUV.xy,          0.0, 0.0)).x; // LU (0, 0)
-    samples.y = tex2Dlod(shadowSampler, float4(shadowUV.xy + sm4.yz, 0.0, 0.0)).x; // LD (0, w)
-    samples.z = tex2Dlod(shadowSampler, float4(shadowUV.xy + sm4.zx, 0.0, 0.0)).x; // RU (w, 0)
-    samples.w = tex2Dlod(shadowSampler, float4(shadowUV.xy + sm4.zw, 0.0, 0.0)).x; // RD (w, w)
+    samples.x = tex2Dlod(shadowSampler, float4(shadowUV.xy,          0, 0)).x; // LU (0, 0)
+    samples.y = tex2Dlod(shadowSampler, float4(shadowUV.xy + sm4.yz, 0, 0)).x; // LD (0, w)
+    samples.z = tex2Dlod(shadowSampler, float4(shadowUV.xy + sm4.zx, 0, 0)).x; // RU (w, 0)
+    samples.w = tex2Dlod(shadowSampler, float4(shadowUV.xy + sm4.zw, 0, 0)).x; // RD (w, w)
 
     float2 fracUV = frac(shadowUV.xy / sm4.w);                                     // Sub-texel bilinear fraction
     float4 lit    = saturate((samples - shadowUV.z) * DEFERRED_SHADOW_DEPTH_SCALE + shadowBias);
@@ -152,9 +158,9 @@ float2 ComputeReflectionCloudUV(float2 pixelCloudUV, float3 worldPos, float3 ref
 // Evaluates linear-roughness-scaled horizon transition factor reusing invRoughness = 1 / linearRoughness
 float EvaluateHorizonBlend(float reflectDirZ, float invRoughness)
 {
-    float horizonSharpness = max((0.5 * invRoughness) / DEFERRED_HORIZON_BLUR_SCALE, 0.5);
-    return smoothstep(0, 1, reflectDirZ * horizonSharpness + 0.5);
-}
+    float horizonSharp = reflectDirZ * invRoughness / DEFERRED_HORIZON_BLUR_SCALE ;
+    return smoothstep(0, 1, (horizonSharp * 0.5 + 0.5));
+} // max rough 1.0 -> inv rough 1.0 -> sharpness 0.5 -> RZ[-1,+1] * 0.5 + 0.5 -> [0, 1]
 
 // Evaluates Half-Lambert average of DirectionalLight[1..2] plus AmbientLightColor
 float3 EvaluateAccentLightAverage(float3 dir)
@@ -413,17 +419,19 @@ float4 PS_DeferredSunAmbient(VSOutput In) : COLOR
     float4 rt2   = tex2D(GBuffer2Sampler, uv);                                  // RT2 (G16R16): Octahedron WorldNormal in RG
     float  viewZ = tex2D(DepthTextureSampler, uv).r;                            // Linear View Space Z from LinearizeDepth
 
-    // Decode exact integer MatID from COMMON.FXH registry; clip sky background directly
+    // Decode exact integer MatID from COMMON.FXH registry; clip only sky/unwritten pixels (0)
     int matId = DecodeGBufferMatID(rt1.a);
     if (matId == COMMON_MATID_SKY)
-    {        clip(-1);    }
+    {
+        clip(-1);
+    }
 
     // Decode linear base albedo, PBR material channels, and octahedron WorldNormal
     float3 srgb            = rt0.rgb * DEFERRED_UNORM_DECODE_GAIN;              // Rescale 2x UNORM8 RT0 with 255/256 alignment
     float3 baseColorLinear = srgb * srgb;                                       // Convert Gamma 2.0 albedo to linear [0, 4)
     float  s               = rt1.r * DEFERRED_UNORM_DECODE_GAIN;                // Remap spec peak sRGB [0, 1] to [0, 2]
     float  specPeak        = s * s * lerp(1, s, DEFERRED_SPEC_DECODE_CURVE);  // Linearize specular peak reflectance
-    float  metalness       = smoothstep(0, 1, rt1.g);                       // Smooth-shaped metalness mask [0, 1]
+    float  metalness       = rt1.g ; // smoothstep(0, 1, rt1.g);                       // Smooth-shaped metalness mask [0, 1]
     float  linearRoughness = (rt1.b * 255 + 1) / 256.0;                     // Non-zero linear roughness in [1/256, 1.0]
     float  invRoughness    = 1.0 / linearRoughness;                             // Smoothness reciprocal reused for spec & horizon blur
     float3 worldNormal     = DecodeOctahedronNormal(rt2.rg * 2 - 1);        // Unfold G16R16 octahedron WorldNormal
@@ -445,6 +453,7 @@ float4 PS_DeferredSunAmbient(VSOutput In) : COLOR
     float  terminatorMask = (rawNdotL > 0) ? 1 : 0;                   // Hard terminator cutoff for specular (no Lambert attenuation)
 
     bool   isGround       = ((matId == COMMON_MATID_TERRAIN) || (matId == COMMON_MATID_GROUND_OBJECT));
+    float  shadowVis      = 1.0;
 
     if (HasShadow)
     {
@@ -453,7 +462,7 @@ float4 PS_DeferredSunAmbient(VSOutput In) : COLOR
                           : (DEFERRED_SHADOW_BIAS_OBJECT);
         float4 shadowClip = mul(worldPos4, ShadowMapWorldToShadow);             // Project world point into shadow clip space
         float3 shadowUV   = shadowClip.xyz / shadowClip.w;                      // Perspective divide to shadow UV + depth
-        float  shadowVis  = TrilinearShadowPCF(                                 // Evaluate FXFXH-aligned 2x2 PCF visibility
+        shadowVis         = TrilinearShadowPCF(                                 // Evaluate FXFXH-aligned 2x2 PCF visibility
             ShadowMapSampler,
             shadowUV,
             Shadowmap_Zero_Zero_OneOverMapSize_OneOverMapSize,
@@ -478,23 +487,34 @@ float4 PS_DeferredSunAmbient(VSOutput In) : COLOR
     float3 irradiance     = EvaluateAccentLightAverage(worldNormal);
     float3 ambientDiffuse = diffuseAlbedo * irradiance;                         // Ambient diffuse contribution
 
-    // Evaluate procedural ambient specular (ENV_CUSTOM cubemap vs horizon blur + z=1024 dynamic cloud)
-    float3 upperSky     = EvaluateAccentLightAverage(reflectDir);               // Two-accent Half-Lambert avg + AmbientLightColor
-#ifdef ENV_CUSTOM
-    float  envMip       = log2(linearRoughness) + DEFERRED_ENV_MIP_BIAS;        // cmft prefiltered cubemap (9 mips: 0..8)
-    float3 envCubeColor = texCUBElod(EnvironmentTextureSampler, float4(reflectDir, envMip)).rgb; // Raw cubemap (no gamma decode)
-    float3 envColor     = envCubeColor * upperSky;                              // Modulate cubemap by accent sky dome (no sky/ground split)
-#else // !ENV_CUSTOM
-    float  horizonMix   = EvaluateHorizonBlend(reflectDir.z, invRoughness);     // Roughness-scaled horizon smoothstep
-    float3 envColor     = lerp(AmbientLightColor, upperSky, horizonMix);        // Procedural sky/ground environment radiance
+    // Evaluate optional shadowed sun-aligned darkening (reuses parabolic sunSpecLobe; applies to all env paths)
+    float  skyShadowFactor  = 1.0;                                              // Default 1 (no shadow darkening when SHADOW_DARKEN_ENV is off)
+#ifdef SHADOW_DARKEN_ENV
+    skyShadowFactor         = 1.0 - (1.0 - shadowVis) * sunSpecLobe;            // Attenuate accent sky when shadowed & aligned with sun lobe
+#endif // SHADOW_DARKEN_ENV
 
-    if ((!isGround) && (matId != COMMON_MATID_BASIC_NEUTRAL) && (reflectDir.z > DEFERRED_CLOUD_MIN_RZ))
+    // Evaluate ambient specular base + mutually exclusive ENV_CUSTOM cubemap vs dynamic cloud detail
+    float3 upperSky         = EvaluateAccentLightAverage(reflectDir);           // Two-accent Half-Lambert avg + AmbientLightColor
+    float3 shadowedUpperSky = lerp(AmbientLightColor, upperSky, skyShadowFactor);
+    float  horizonMix       = EvaluateHorizonBlend(reflectDir.z, invRoughness); // Roughness-scaled horizon smoothstep
+    float3 envColor         = lerp(AmbientLightColor, shadowedUpperSky, horizonMix); // Base/ground ambient specular (retains shadow darkening)
+
+    bool   allowEnvDetail   = (!isGround) && (matId != COMMON_MATID_BASIC_NEUTRAL); // Exclude ground & BasicW3D neutral from cubemap/cloud detail
+#ifdef ENV_CUSTOM
+    if (allowEnvDetail)
+    {
+        float  envMip       = log2(linearRoughness) + DEFERRED_ENV_MIP_BIAS;    // cmft prefiltered cubemap (9 mips: 0..8)
+        float3 envCubeColor = texCUBElod(EnvironmentTextureSampler, float4(reflectDir, envMip)).rgb; // Raw cubemap (no gamma decode)
+        envColor            = envCubeColor * shadowedUpperSky;                  // Attenuate only accent lights; floor stays envCubeColor * AmbientLightColor
+    }
+#else // !ENV_CUSTOM
+    if (allowEnvDetail && (reflectDir.z > DEFERRED_CLOUD_MIN_RZ))
     {
         float2 refCloudUV   = ComputeReflectionCloudUV(pixelCloudUV, worldPos, reflectDir); // Intersect R with z=1024 cloud plane
-        float  cloudFade    = saturate((reflectDir.z - DEFERRED_CLOUD_MIN_RZ) * 2);       // Fade out R.z in [0.625 -> 0.125]
-        float  cloudMip     = log2(linearRoughness) + DEFERRED_CLOUD_MIP_BIAS;        // Equivalent to log2(sqrt(linearRoughness)) + bias
+        float  cloudFade    = saturate((reflectDir.z - DEFERRED_CLOUD_MIN_RZ) * 2);         // Fade out R.z in [0.625 -> 0.125]
+        float  cloudMip     = log2(linearRoughness) + DEFERRED_CLOUD_MIP_BIAS;              // Equivalent to log2(sqrt(linearRoughness)) + bias
         float3 refCloudSrgb = tex2Dlod(CloudTextureSampler, float4(refCloudUV, 0, cloudMip)).rgb;
-        envColor           *= lerp(float3(1, 1, 1), refCloudSrgb * refCloudSrgb, cloudFade);
+        envColor           *= lerp(1, refCloudSrgb * refCloudSrgb, cloudFade);
     }
 #endif // ENV_CUSTOM
 
@@ -502,7 +522,7 @@ float4 PS_DeferredSunAmbient(VSOutput In) : COLOR
     // Grazing term clamped by roughness, simulate G term
     float3 envF0        = (matId == COMMON_MATID_COMMUNITY_PBR)? (baseColorLinear ): (baseColorHue ); // full metal f0
     envF0 *= metalness ; // Environment Fresnel : zero dielectric base
-    float3 envFresnel   = lerp(envF0, float3(1, 1, 1), pow(grazing, 3)); 
+    float3 envFresnel   = lerp(envF0, 1, pow(grazing, 3)); 
     // Schlick grazing approx (integer pow will become mult in compiler)
     float3 ambientSpec  = envColor * envFresnel;                                // Ambient specular contribution
 
@@ -519,7 +539,8 @@ float4 PS_DeferredSunAmbient(VSOutput In) : COLOR
                       + ambientDiffuse * DEFERRED_MULT_IRRADIANCE
                       + ambientSpec    * DEFERRED_MULT_SKYBOX;
     float3 litColor   = clamp(totalLight * effectiveShroud, 0, DEFERRED_HDR_CLAMP_MAX);
-    return float4(litColor, 1.0);
+    float3 finalColor = (matId == COMMON_MATID_UNLIT) ? (baseColorLinear) : (litColor);
+    return float4(finalColor, 1.0);
 }
 
 // ============================================================================
@@ -549,7 +570,7 @@ technique Default
         FillMode            = SOLID;
         ZEnable             = true;
         ZWriteEnable        = false;
-        ZFunc               = 5;                                                   // D3DCMP_GREATER: Hardware Early-Z skips sky (Z == 1.0)
+        ZFunc               = 5;    // D3DCMP_GREATER: Hardware Early-Z skips sky (Z == 1.0)
         DepthBias           = 0;
         SlopeScaleDepthBias = 0;
         CullMode         = None;
