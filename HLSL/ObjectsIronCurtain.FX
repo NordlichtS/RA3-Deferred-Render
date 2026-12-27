@@ -18,7 +18,7 @@ ObjectsIronCurtain.FX 鈥?Opaque Iron Curtain Shell (GBuffer + Hardware-Stencil 
 
 static const float  IC_FACTION_MASK_THRESHOLD = 0.0625;             // Dyadic 1/16 DXT noise floor for SpecMap.b faction mask
 static const float  IC_SPECULARITY            = 0.5;                // Iron Curtain hull specularity (0.5 -> linear specPeak = 1.0)
-static const float  IC_ROUGHNESS              = 0.25;               // Iron Curtain hull perceptual roughness
+static const float  IC_ROUGHNESS              = 0.15;               // Iron Curtain hull linear roughness
 static const float  IC_SCAN_SPEED             = 0.75;               // Iron Curtain vertical scan wave speed
 static const float  IC_SCAN_INV_PERIOD        = 1.0 / 24.0;         // Iron Curtain scan wave world-Z inverse period
 static const float3 IC_SCAN_COLOR             = float3(1.5, 0.06, 0.03); // Iron Curtain red scanning wave HDR color

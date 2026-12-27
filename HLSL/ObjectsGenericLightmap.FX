@@ -12,6 +12,7 @@ ObjectsGenericLightmap.FX 鈥?LightMap Emissive + PointLight Objects
 #define FORBID_FACTION_COLOR
 #define OBJ_CUSTOM_EMISSIVE_HOOK
 #define OBJ_CUSTOM_DEFAULT_HOOK
+#define OBJ_ENABLE_PROP_EMISSIVE
 
 static const float LIGHTMAP_EMISSIVE_GAIN = 8.0;                    // Linear emissive intensity scale for LightMap
 

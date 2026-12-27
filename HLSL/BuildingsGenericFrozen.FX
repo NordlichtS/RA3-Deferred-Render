@@ -10,4 +10,5 @@ BuildingsGenericFrozen.FX — Neutral Frozen Buildings (Damage Cutout + Flat-Nor
 
 #define FORBID_FACTION_COLOR
 #define SUPPORT_DAMAGE_TEXTURE
+#define FROZEN_GRAYSCALE_INNER
 #include "DeferredFrozen.fxh"

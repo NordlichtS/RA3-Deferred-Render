@@ -9,4 +9,5 @@ BuildingsFactionFrozen.FX — Faction-Colored Frozen Buildings (Damage Cutout + 
 ============================================================================ */
 
 #define SUPPORT_DAMAGE_TEXTURE
+#define FROZEN_GRAYSCALE_INNER
 #include "DeferredFrozen.fxh"

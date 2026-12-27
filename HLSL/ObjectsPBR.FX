@@ -6,11 +6,11 @@ ObjectsPBR.FX — Community Standard PBR Objects (0/1/2-Bone, GBuffer + LightPas
   Standalone deferred PBR shader for community assets using standard PBR maps:
   DiffuseTexture (BaseColor sRGB), SpecMap (R=1-perceptualRoughness, G=metalness,
   B=faction recolor mask, A=linear emissive mask), NormalMap (RG=tangent XY, A=AO reserved).
-  Uses COMMON_MATID_COMMUNITY_PBR (MatID == 6) with 0/1-bone tangent frame and
+  Uses COMMON_MATID_COMMUNITY_PBR (MatID == 3) with 0/1-bone tangent frame and
   2-bone soft skinning (no tangent frame).
 - Completed:
-  * Reverse-derived RT1.r specPeak from parabolic lobe hemisphere integral (0.3061862 / alpha)
-    with sRGB 1st-power dot(N, V) & roughness Fresnel compensation (dielectric/metal unified grazing).
+  * Reverse-derived RT1.r specPeak from parabolic lobe hemisphere integral (0.35355339 / alpha)
+    without precomputed sun Fresnel, keeping rough-dielectric peak attenuation to 0 (pure Lambert).
   * 4x4 ordered Bayer dither translucency in G-Buffer pass when AlphaTestEnable is true.
   * Unified RT0/RT1.g/LightPass decoding with DeferredUtil.fxh & DeferredSunAmbient.FX.
   * Optional linear emissive in LightPass and WaterReflection Default fallback.
@@ -44,10 +44,11 @@ int _SasGlobal : SasGlobal
 // Compile-Time Constants (no constant register slots consumed)
 // ============================================================================
 
-// 0.5 * sqrt(1.5 * 0.25): Cook-Torrance 1/4 x parabolic lobe hemisphere integral (1.5 / alpha^2),
+// 0.5 * sqrt(0.5): matches pow(lobe, 3) parabolic hemisphere integral (2 / r^2),
 // sRGB-encoded into 2x UNORM RT1.r so decoding yields ideal linear peak.
-static const float  PBR_SPEC_PEAK_SRGB_SCALE = 0.33;
-static const float3 PBR_RGB_AVG_WEIGHT       = float3(5, 6, 5) / 16.0; // 
+static const float  PBR_SPEC_PEAK_SRGB_SCALE = 0.35;
+static const float  PBR_DIELECTRIC_F0_SRGB   = 0.5;                    // smooth dielectric sRGB F0
+static const float3 PBR_RGB_AVG_WEIGHT       = float3(5, 6, 5) / 16.0; //
 
 // ============================================================================
 // Material Globals & Samplers (Zero Anisotropy, MipMapLodBias = -1.0)
@@ -116,7 +117,7 @@ float EmissiveMultiplier
     float  UIStep = 0.1;
 > = 0.0;
 
-bool AlphaTestEnable < string UIName = "Alpha Test Enable"; > = false;
+bool AlphaTestEnable < string UIName = "AlphaTestEnable"; > = false;
 
 // ============================================================================
 // Vertex Structures & 0/1/2-Bone Skinning (Slot [2] Has No Tangent Frame)
@@ -315,8 +316,8 @@ float4 PS_ObjPBR_Default(VSOutputObjPBRForward i, uniform bool enableAlphaTest) 
         clip(dif.a * OpacityOverride * i.VertexAlpha - COMMON_ALPHA_CUTOUT_REF);
     }
 
-    float3 baseSrgb = dif.rgb * lerp(float3(1.0, 1.0, 1.0), GetFactionColorSafe() * OBJ_FACTION_COLOR_BOOST, spm.b);
-    float3 emissiveLinear = float3(0.0, 0.0, 0.0);
+    float3 baseSrgb = dif.rgb * lerp(1, GetFactionColorSafe() * OBJ_FACTION_COLOR_BOOST, spm.b);
+    float3 emissiveLinear = float3(0, 0, 0);
     if (EmissiveMultiplier != 0.0)
     {
         float emissiveMask = (EmissiveMultiplier < 0.0) ? (1.0 - spm.a) : (spm.a);
@@ -326,7 +327,7 @@ float4 PS_ObjPBR_Default(VSOutputObjPBRForward i, uniform bool enableAlphaTest) 
     return EvaluateDeferredForwardMinimalPS(baseSrgb, i.WorldPE, OpacityOverride, emissiveLinear);
 }
 
-// Evaluates 4-MRT G-Buffer output with reverse-derived specPeak and community PBR MatID == 6
+// Evaluates 4-MRT G-Buffer output with reverse-derived specPeak and community PBR MatID == 3
 GBufferMRTOut PS_ObjPBR_GBuffer(VSOutputObjPBRGBuffer i, float2 vpos : VPOS, uniform bool enableAlphaTest)
 {
     float  ndcDepth = i.ClipZW.x / i.ClipZW.y;
@@ -341,7 +342,7 @@ GBufferMRTOut PS_ObjPBR_GBuffer(VSOutputObjPBRGBuffer i, float2 vpos : VPOS, uni
     }
 
     // Standard linear faction tint lerp (no smooth-mask denoising threshold)
-    float3 baseSrgb = dif.rgb * lerp(float3(1.0, 1.0, 1.0), GetFactionColorSafe() * OBJ_FACTION_COLOR_BOOST, spm.b);
+    float3 baseSrgb = dif.rgb * lerp(1, GetFactionColorSafe() * OBJ_FACTION_COLOR_BOOST, spm.b);
 
     // AO channel declared/reserved for future use, currently ignored
     float aoChannel = nrm.a;
@@ -349,22 +350,19 @@ GBufferMRTOut PS_ObjPBR_GBuffer(VSOutputObjPBRGBuffer i, float2 vpos : VPOS, uni
     // Unnormalized World Space normal (EncodeOctahedronNormal performs L1 projection downstream)
     float2 nxy         = DecodeNormalMapXY(nrm.xy);
     float3 worldNormal = i.WorldN + (nxy.x * i.WorldB + nxy.y * i.WorldT) * BumpScale;
-    float  invLenNV    = rsqrt(max(dot(worldNormal, worldNormal) * dot(i.WorldPE, i.WorldPE), DEFERRED_OCT_EPSILON));
-    float  nDotV       = saturate(dot(worldNormal, -i.WorldPE) * invLenNV);
 
     // Perceptual roughness -> linear roughness (no extra zero clamp; decode guarantees >= 1/256)
     float perceptualRoughness = lerp(1.0, MinRoughness, spm.r);
     float linearRoughness     = perceptualRoughness * perceptualRoughness;
     float metalness           = spm.g;
 
-    // Reverse-derived ideal sRGB specular peak + 1st-power dot(N, V) & roughness Fresnel compensation
-    float baseSpecSrgb     = PBR_SPEC_PEAK_SRGB_SCALE / linearRoughness;
-    float smoothness       = 1.0 - perceptualRoughness;                  // 0 at max roughness, 1 at zero roughness
-    float metalLumaSrgb    = saturate(dot(baseSrgb, PBR_RGB_AVG_WEIGHT));// Equal-weight sRGB luma F0 in [0, 1]
-    float f0Factor         = lerp(smoothness, metalLumaSrgb, metalness); // Head-on attenuation (unchanged)
-    float fresnelWeight    = (1.0 - nDotV) * smoothness;                 // Equivalent to lerp(f0, lerp(1, f0, r), 1 - nDotV)
-    float specFactor       = lerp(f0Factor, 1.0, fresnelWeight);         // Grazing approaches 1.0 as r -> 0 for all materials
-    float specularity      = baseSpecSrgb * specFactor;
+    // Reverse-derived ideal sRGB specular peak (no precomputed sun Fresnel; rough dielectric fades to pure Lambert)
+    float baseSpecSrgb   = PBR_SPEC_PEAK_SRGB_SCALE / linearRoughness;
+    float smoothness     = 1.0 - perceptualRoughness;                      // 0 at max roughness -> pure Lambert for rough dielectric
+    float dielectricF0   = PBR_DIELECTRIC_F0_SRGB * smoothness;            // Dielectric sRGB F0 attenuated to 0 at max roughness
+    float metalLumaSrgb  = saturate(dot(baseSrgb, PBR_RGB_AVG_WEIGHT));    // Equal-weight sRGB luma F0 in [0, 1]
+    float specFactor     = lerp(dielectricF0, metalLumaSrgb, metalness);
+    float specularity    = baseSpecSrgb * specFactor;
 
     return EncodeGBufferStandard(
         baseSrgb, i.TintSrgb, worldNormal, specularity, metalness, linearRoughness, EncodeGBufferMatID(COMMON_MATID_COMMUNITY_PBR), ndcDepth
@@ -377,13 +375,13 @@ float4 PS_ObjPBR_LightPass(VSOutputObjPBRLightPass i, float2 vpos : VPOS) : COLO
     bool hasEmissive = (EmissiveMultiplier != 0.0);
     if ((NumPointLights <= 0) && (!hasEmissive))
     {
-        return float4(0.0, 0.0, 0.0, 0.0);                          // Zero clip() so Hardware Stencil bit 2 is ALWAYS written
+        return float4(0, 0, 0, 0);                          // Zero clip() so Hardware Stencil bit 2 is ALWAYS written
     }
 
     float2 uv              = (vpos + 0.5) / FrameBufferSize;
     float4 rt0             = tex2Dlod(GBuffer0Sampler, float4(uv, 0.0, 0.0));
     float3 baseColorLinear = DecodeGBufferAlbedoLinear(rt0);
-    float3 outLight        = float3(0.0, 0.0, 0.0);
+    float3 outLight        = float3(0, 0, 0);
 
     if (hasEmissive)
     {
@@ -490,12 +488,25 @@ technique GBuffer
         PixelShader      = PS_GBuffer_Arr[ AlphaTestChooserExpr() ];
         FillMode         = SOLID;
         ZEnable          = true; ZFunc = 4; ZWriteEnable = true; CullMode = 2;
-        AlphaTestEnable  = false; AlphaBlendEnable = false; ColorWriteEnable = 15;
+        AlphaTestEnable  = false; AlphaBlendEnable = false; ColorWriteEnable = 15; ColorWriteEnable1 = 15;
         // StencilEnable intentionally omitted: C++ renderUnits/renderStructures writes bits 0..1, 3..6, 7 and resets StencilEnable=0
     }
 }
 
 technique LightPass
+{
+    pass p0
+    {
+        VertexShader     = VS_Light_Arr[ VSchooserExpr() ];
+        PixelShader      = compile ps_3_0 PS_ObjPBR_LightPass();
+        ZEnable          = true; ZFunc = 3; ZWriteEnable = false; CullMode = 2;
+        AlphaTestEnable  = false; AlphaBlendEnable = true; SrcBlend = 2; DestBlend = 2; ColorWriteEnable = 15;
+        StencilEnable    = true; StencilFunc = Always; StencilPass = Replace; StencilFail = Keep; StencilZFail = Keep;
+        StencilRef       = 4; StencilMask = 4; StencilWriteMask = 4;
+    }
+}
+
+technique PropEmissive
 {
     pass p0
     {

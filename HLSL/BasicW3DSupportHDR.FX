@@ -12,6 +12,5 @@ BasicW3DSupportHDR.FX — Simple Material with HDRMultiplier
   * Never nest another .FX include; include depth stays <= 2.
 ============================================================================ */
 
-#define FORBID_FACTION_COLOR
 #define BASICW3D_SUPPORT_HDR
 #include "DeferredBasicW3D.fxh"

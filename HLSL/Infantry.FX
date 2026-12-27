@@ -7,7 +7,7 @@ Infantry.FX — 0/1/2-Bone Infantry & Faction-Colored BasicW3D Effects
   routing, ColorSpecular/Shininess in G-Buffer, faction recolor via Texture_0.a,
   and faction-tinted ColorEmissive/additive LightPass).
 - Completed:
-  * Migrated to DeferredBasicW3D.fxh with BASICW3D_SUPPORT_RECOLOR & MatID = 4.
+  * Migrated to DeferredBasicW3D.fxh with BASICW3D_SUPPORT_RECOLOR & MatID = 6.
 - Planned:
   * Verify faction infantry & community faction-colored emissive props in-game.
 - Caveats:

@@ -47,13 +47,13 @@ DeferredObjectBuilding.fxh — Multi-Texture Tangent-Frame Objects & Buildings F
     #endif
 #endif
 
-static const float OBJ_DEFAULT_K_SPECULAR            = 1.0;         // Default SpecMap specular scale
-static const float OBJ_DEFAULT_MIN_ROUGHNESS         = 0.125;        // Default perceptual roughness at SpecMap.r = 1
-static const float OBJ_DEFAULT_MAX_ROUGHNESS         = 0.875;       // Default perceptual roughness at SpecMap.r = 0
-static const float OBJ_FALLBACK_SPECULARITY          = 0.25;        // Fallback RT1.r when OBJ_NO_SPECMAP is defined
-static const float OBJ_FALLBACK_PERCEPTUAL_ROUGHNESS = 0.50;        // Fallback perceptual roughness when OBJ_NO_SPECMAP is defined
+static const float OBJ_DEFAULT_K_SPECULAR        = 1.0;         // Default SpecMap specular scale
+static const float OBJ_DEFAULT_MIN_ROUGHNESS     = 1.0 / 16.0;  // Default linear roughness floor (also inverse numerator)
+static const float OBJ_DEFAULT_MAX_ROUGHNESS     = 1.0;         // Default linear roughness ceiling at specSrgb <= minRoughness
+static const float OBJ_FALLBACK_SPECULARITY      = 0.25;        // Fallback RT1.r when OBJ_NO_SPECMAP is defined
+static const float OBJ_FALLBACK_LINEAR_ROUGHNESS = 0.25;        // Fallback linear roughness when OBJ_NO_SPECMAP is defined
 
-// Maps Objects/Buildings SpecMap (R=spec/gloss, G=metalness) to G-Buffer RT1 channels (perceptual roughness squared after custom hook)
+// Maps Objects/Buildings SpecMap (R=spec, G=metalness) to G-Buffer RT1 channels (linear roughness back-derived from peak)
 void MapObjSpecMapToGBuffer(
     float4    spm,
     float     envMult,
@@ -62,15 +62,16 @@ void MapObjSpecMapToGBuffer(
     float     maxRoughness,
     out float outSpecularity,
     out float outPseudoMetalness,
-    out float outPerceptualRoughness
+    out float outLinearRoughness
 )
 {
-    outSpecularity         = saturate(max(spm.r, spm.g) * envMult * kSpecular * 0.5);
-    outPseudoMetalness     = spm.g;
-    outPerceptualRoughness = lerp(maxRoughness, minRoughness, spm.r);
-}
+    float specSrgb     = saturate(max(spm.r * envMult, spm.g) * kSpecular);
+    outSpecularity     = specSrgb * 0.5;
+    outPseudoMetalness = spm.g;
+    outLinearRoughness = min(minRoughness / max(specSrgb, minRoughness), maxRoughness);
+}   // Full [minRoughness, maxRoughness] range; reaches maxRoughness when specSrgb <= minRoughness
 
-#if defined(OBJ_ENABLE_POINTLIGHT_LOOP) || defined(OBJ_CUSTOM_EMISSIVE_HOOK) || (defined(SUPPORT_DAMAGE_TEXTURE) && !defined(SUPPORT_DAMAGE_FILL))
+#if defined(OBJ_ENABLE_POINTLIGHT_LOOP) || defined(OBJ_CUSTOM_EMISSIVE_HOOK) || defined(OBJ_CUSTOM_EMISSIVE_GBUF_HOOK) || (defined(SUPPORT_DAMAGE_TEXTURE) && !defined(SUPPORT_DAMAGE_FILL))
     #define OBJ_HAS_LIGHTPASS
 #endif
 
@@ -104,7 +105,7 @@ sampler2D DiffuseTextureSampler < string Texture = "DiffuseTexture"; > = sampler
 };
 
 #if !defined(OBJ_NO_SPECMAP)
-float EnvMult < string UIName = "Reflection Multiplier"; string UIWidget = "Slider"; float UIMin = 0.0; float UIMax = 1.0; float UIStep = 0.01; > = 1.0;
+float EnvMult < string UIName = "EnvMult(Reflection)"; string UIWidget = "Slider"; float UIMin = 0.0; float UIMax = 1.0; float UIStep = 0.01; > = 1.0;
 
 texture SpecMap < string UIName = "(SPM)SpecMap"; string ResourceMapType = "Normal"; string TextureColorSpace = "Linear"; >;
 sampler2D SpecMapSampler < string Texture = "SpecMap"; > = sampler_state
@@ -176,7 +177,11 @@ struct VSOutputObjLightPass
     float4 Position    : POSITION;
     float4 MainTexUV   : TEXCOORD0;
     float3 WorldPE     : TEXCOORD1;
+#if defined(OBJ_USE_VERTEX_COLOR_RGB)
+    float4 VertexColor : COLOR0;
+#else
     float  VertexAlpha : COLOR0;
+#endif
 };
 
 struct VSOutputObjForward
@@ -208,8 +213,8 @@ void TransformObjVertex(
 )
 {
     outWorldN = float3(0.0, 0.0, 1.0);
-    outWorldT = float3(0.0, 0.0, 0.0);
-    outWorldB = float3(0.0, 0.0, 0.0);
+    outWorldT = float3(0, 0, 0);
+    outWorldB = float3(0, 0, 0);
     outAlpha  = i.color0.w;
 
     if (BonePerVertex == 0)
@@ -252,7 +257,11 @@ VSOutputObjGBuffer VS_ObjGBuffer(VSInputObj i, uniform int BonePerVertex)
     Out.MainTexUV   = float4(i.texcoord0.xy, i.texcoord1.xy);
     Out.WorldPE     = worldPos - EyePosition;
     Out.VertexAlpha = vAlpha;
+#if defined(OBJ_USE_VERTEX_COLOR_RGB)
+    Out.TintSrgb    = sqrt(max(TintColor * i.color0.rgb, 0.0)) * 0.5; // Fold vertex color RGB & 0.5 * sqrt(TintColor)
+#else
     Out.TintSrgb    = sqrt(max(TintColor, 0.0)) * 0.5;               // Precompute UNORM-aligned 0.5 * sqrt(TintColor)
+#endif
     return Out;
 }
 
@@ -268,7 +277,11 @@ VSOutputObjLightPass VS_ObjLightPass(VSInputObj i, uniform int BonePerVertex)
     Out.Position    = mul(float4(worldPos, 1.0), ViewProjection);    // Bit-exact clip depth matching GBuffer
     Out.MainTexUV   = float4(i.texcoord0.xy, i.texcoord1.xy);
     Out.WorldPE     = worldPos - EyePosition;
+#if defined(OBJ_USE_VERTEX_COLOR_RGB)
+    Out.VertexColor = float4(i.color0.rgb, vAlpha);
+#else
     Out.VertexAlpha = vAlpha;
+#endif
     return Out;
 }
 
@@ -313,10 +326,10 @@ float4 PS_ObjDefault(VSOutputObjForward i) : COLOR
 {
     float4 dif            = tex2D(DiffuseTextureSampler, i.MainTexUV.xy);
     float3 outColor       = dif.rgb;
-    float3 emissiveLinear = float3(0.0, 0.0, 0.0);
+    float3 emissiveLinear = float3(0, 0, 0);
 #if !defined(OBJ_NO_SPECMAP) && !defined(FORBID_FACTION_COLOR)
     float4 spm      = tex2D(SpecMapSampler, i.MainTexUV.xy);
-    outColor       *= lerp(float3(1.0, 1.0, 1.0), GetFactionColorSafe() * OBJ_FACTION_COLOR_BOOST, spm.b);
+    outColor       *= lerp(1, GetFactionColorSafe() * OBJ_FACTION_COLOR_BOOST, spm.b);
 #endif
 #if defined(SUPPORT_DAMAGE_FILL)
     float4 dmg      = tex2D(DamagedTextureSampler, i.MainTexUV.zw);
@@ -325,7 +338,7 @@ float4 PS_ObjDefault(VSOutputObjForward i) : COLOR
     outColor       *= dmg.rgb;
 #elif defined(SUPPORT_DAMAGE_TEXTURE)
     float4 dmg      = tex2D(DamagedTextureSampler, i.MainTexUV.zw);
-    dmg             = lerp(dmg, float4(1.0, 1.0, 1.0, 1.0), i.VertexAlpha);
+    dmg             = lerp(dmg, float4(1, 1, 1, 1), i.VertexAlpha);
     float  alpha    = dif.a * OpacityOverride * dmg.a;
     clip(alpha - COMMON_ALPHA_CUTOUT_REF);
     outColor       *= dmg.rgb;
@@ -344,16 +357,26 @@ float4 PS_ObjDefault(VSOutputObjForward i) : COLOR
     float facetFresnel = GetFacetFresnelCheap(i.WorldPE);
     ModifyObjDefaultForward(i.MainTexUV, i.VertexAlpha, i.WorldPE, facetFresnel, GetFactionColorSafe(), Time, outColor, emissiveLinear);
 #endif
-    return EvaluateDeferredForwardMinimalPS(outColor, i.WorldPE, OpacityOverride, emissiveLinear);
+#if defined(OBJ_IGNORE_OPACITY_OVERRIDE_ALPHA)
+    float defaultAlpha = 1.0;
+#else
+    float defaultAlpha = OpacityOverride;
+#endif
+    return EvaluateDeferredForwardMinimalPS(outColor, i.WorldPE, defaultAlpha, emissiveLinear);
 }
 
 // Evaluates Multi-Texture 4-MRT G-Buffer output with optional style and material hooks
-GBufferMRTOut PS_ObjGBuffer(VSOutputObjGBuffer i)
+GBufferMRTOut PS_ObjGBuffer(
+    VSOutputObjGBuffer i
+#if defined(OBJ_SUPPORT_XRAY)
+    , float2 vpos : VPOS
+#endif
+)
 {
     float ndcDepth        = i.ClipZW.x / i.ClipZW.y;
     float specularity     = OBJ_FALLBACK_SPECULARITY;
     float pseudoMetalness = 0.0;
-    float roughness       = OBJ_FALLBACK_PERCEPTUAL_ROUGHNESS;
+    float roughness       = OBJ_FALLBACK_LINEAR_ROUGHNESS;
 
     float kSpecular    = OBJ_DEFAULT_K_SPECULAR;
     float minRoughness = OBJ_DEFAULT_MIN_ROUGHNESS;
@@ -366,16 +389,20 @@ GBufferMRTOut PS_ObjGBuffer(VSOutputObjGBuffer i)
 #if !defined(OBJ_NO_SPECMAP)
     float4 spm = tex2D(SpecMapSampler, i.MainTexUV.xy);
 #elif defined(OBJ_CUSTOM_GBUFFER_HOOK)
-    float4 spm = float4(0.0, 0.0, 0.0, 0.0);
+    float4 spm = float4(0, 0, 0, 0);
 #endif
 
+#if defined(OBJ_IGNORE_OPACITY_OVERRIDE_ALPHA)
+    float alpha = dif.a;
+#else
     float alpha = dif.a * OpacityOverride;
+#endif
 #if defined(SUPPORT_DAMAGE_FILL)
     float4 dmg = tex2D(DamagedTextureSampler, i.MainTexUV.zw);
     alpha     *= dmg.a * (1.0 - i.VertexAlpha);
 #elif defined(SUPPORT_DAMAGE_TEXTURE)
     float4 dmg = tex2D(DamagedTextureSampler, i.MainTexUV.zw);
-    dmg        = lerp(dmg, float4(1.0, 1.0, 1.0, 1.0), i.VertexAlpha);
+    dmg        = lerp(dmg, float4(1, 1, 1, 1), i.VertexAlpha);
     alpha     *= dmg.a;
 #elif defined(SUPPORT_JAPAN_BUILDUP)
     float buildMask = (i.MainTexUV.y > (1.0 - i.VertexAlpha)) ? (1.0) : (0.0);
@@ -386,10 +413,16 @@ GBufferMRTOut PS_ObjGBuffer(VSOutputObjGBuffer i)
 
     clip(alpha - COMMON_ALPHA_CUTOUT_REF);
 
-#if !defined(OBJ_NO_SPECMAP) && !defined(FORBID_FACTION_COLOR)
-    float3 baseSrgb = ComputeBaseColorSrgbSmoothMask(dif.rgb, GetFactionColorSafe() * OBJ_FACTION_COLOR_BOOST, spm.b, OBJ_FACTION_MASK_THRESHOLD);
-#else
+#if defined(OBJ_SUPPORT_XRAY)
+    // Screen-space NDC circle X-Ray mask (pure transparent r <= 0.25, pure opaque r >= 0.5, no distance protection)
+    float2 xrayNdc     = ((vpos + 0.5) / FrameBufferSize) * 2.0 - 1.0;
+    float  xrayOpacity = saturate(length(xrayNdc) * 4.0 - 1.0);
+    clip(xrayOpacity - ComputeBayer2x2(vpos));
+#endif
+
     float3 baseSrgb = dif.rgb;
+#if !defined(OBJ_NO_SPECMAP) && !defined(FORBID_FACTION_COLOR)
+    baseSrgb        = ComputeBaseColorSrgbSmoothMask(dif.rgb, GetFactionColorSafe() * OBJ_FACTION_COLOR_BOOST, spm.b, OBJ_FACTION_MASK_THRESHOLD);
 #endif
 
 #if defined(SUPPORT_TERRAIN_MACRO)
@@ -412,8 +445,7 @@ GBufferMRTOut PS_ObjGBuffer(VSOutputObjGBuffer i)
     ModifyObjGBufferMaterial(dif.rgb, spm, GetFactionColorSafe() * OBJ_FACTION_COLOR_BOOST, baseSrgb, specularity, pseudoMetalness, roughness);
 #endif
 
-    // Convert fitted perceptual roughness to linear roughness before writing G-Buffer RT1.b
-    roughness          = roughness * roughness;
+    // Write linear roughness directly to G-Buffer RT1.b
     float4 nrm         = tex2D(NormalMapSampler, i.MainTexUV.xy);
     float3 worldNormal = ComputeObjWorldNormal(nrm, i.WorldN, i.WorldT, i.WorldB);
     return EncodeGBufferStandard(
@@ -425,13 +457,17 @@ GBufferMRTOut PS_ObjGBuffer(VSOutputObjGBuffer i)
     #if defined(SUPPORT_DAMAGE_TEXTURE) || defined(SUPPORT_JAPAN_BUILDUP)
 float4 PS_ObjShadowCutout(VSOutputObjShadow i) : COLOR
 {
+#if defined(OBJ_IGNORE_OPACITY_OVERRIDE_ALPHA)
+    float alpha = tex2D(DiffuseTextureSampler, i.MainTexUV.xy).a;
+#else
     float alpha = tex2D(DiffuseTextureSampler, i.MainTexUV.xy).a * OpacityOverride;
+#endif
         #if defined(SUPPORT_DAMAGE_FILL)
     float4 dmg = tex2D(DamagedTextureSampler, i.MainTexUV.zw);
     alpha     *= dmg.a * (1.0 - i.VertexAlpha);
         #elif defined(SUPPORT_DAMAGE_TEXTURE)
     float4 dmg = tex2D(DamagedTextureSampler, i.MainTexUV.zw);
-    dmg        = lerp(dmg, float4(1.0, 1.0, 1.0, 1.0), i.VertexAlpha);
+    dmg        = lerp(dmg, float4(1, 1, 1, 1), i.VertexAlpha);
     alpha     *= dmg.a;
         #elif defined(SUPPORT_JAPAN_BUILDUP)
     float buildMask = (i.MainTexUV.y > (1.0 - i.VertexAlpha)) ? (1.0) : (0.0);
@@ -456,7 +492,23 @@ float4 PS_ObjLightPass(VSOutputObjLightPass i, float2 vpos : VPOS) : COLOR
     float2 uv = (vpos + 0.5) / FrameBufferSize;
     #endif
 
-    #if defined(OBJ_CUSTOM_EMISSIVE_HOOK) && defined(OBJ_ENABLE_POINTLIGHT_LOOP)
+    #if defined(OBJ_CUSTOM_EMISSIVE_GBUF_HOOK) && defined(OBJ_ENABLE_POINTLIGHT_LOOP)
+    float4 rt0             = tex2Dlod(GBuffer0Sampler, float4(uv, 0.0, 0.0));
+    float4 rt1             = tex2Dlod(GBuffer1Sampler, float4(uv, 0.0, 0.0));
+    float4 rt2             = tex2Dlod(GBuffer2Sampler, float4(uv, 0.0, 0.0));
+    float3 worldNormal     = DecodeOctahedronNormal(rt2.rg * 2.0 - 1.0);
+    float3 viewDir         = normalize(-i.WorldPE);
+    float3 worldPos        = i.WorldPE + EyePosition;
+    float3 baseColorLinear = DecodeGBufferAlbedoLinear(rt0);
+        #if defined(OBJ_USE_VERTEX_COLOR_RGB)
+    float4 vtxColor        = i.VertexColor;
+        #else
+    float4 vtxColor        = float4(1.0, 1.0, 1.0, i.VertexAlpha);
+        #endif
+    float3 emissive        = ComputeObjCustomEmissiveGBuf(i.MainTexUV, vtxColor, worldPos, worldNormal, viewDir, baseColorLinear, rt1, GetFactionColorSafe(), Time);
+    float3 ptLight         = EvaluateDeferredPointLightsFromGBuffer(rt0, rt1, worldNormal, i.WorldPE, viewDir);
+    return float4(clamp(emissive + ptLight, 0.0, OBJ_PLIGHT_HDR_MAX), 1.0);
+    #elif defined(OBJ_CUSTOM_EMISSIVE_HOOK) && defined(OBJ_ENABLE_POINTLIGHT_LOOP)
     float4 rt0             = tex2Dlod(GBuffer0Sampler, float4(uv, 0.0, 0.0));
     float4 rt1             = tex2Dlod(GBuffer1Sampler, float4(uv, 0.0, 0.0));
     float4 rt2             = tex2Dlod(GBuffer2Sampler, float4(uv, 0.0, 0.0));
@@ -470,12 +522,12 @@ float4 PS_ObjLightPass(VSOutputObjLightPass i, float2 vpos : VPOS) : COLOR
     #elif defined(OBJ_CUSTOM_EMISSIVE_HOOK)
     float3 viewDir  = normalize(-i.WorldPE);
     float3 worldPos = i.WorldPE + EyePosition;
-    float3 emissive = ComputeObjCustomEmissive(i.MainTexUV, i.VertexAlpha, worldPos, float3(0.0, 0.0, 1.0), viewDir, float3(1.0, 1.0, 1.0), GetFactionColorSafe(), Time);
+    float3 emissive = ComputeObjCustomEmissive(i.MainTexUV, i.VertexAlpha, worldPos, float3(0.0, 0.0, 1.0), viewDir, float3(1, 1, 1), GetFactionColorSafe(), Time);
     return float4(clamp(emissive, 0.0, OBJ_PLIGHT_HDR_MAX), 1.0);
     // Burnt damage edge emissive temporarily disabled; fall through to standard PointLight / Stencil bit 2 path
     /*
     #elif defined(SUPPORT_DAMAGE_TEXTURE) && !defined(SUPPORT_DAMAGE_FILL)
-    float4 dmg      = (i.VertexAlpha < COMMON_ALPHA_CUTOUT_REF) ? (tex2D(DamagedTextureSampler, i.MainTexUV.zw)) : (float4(1.0, 1.0, 1.0, 1.0));
+    float4 dmg      = (i.VertexAlpha < COMMON_ALPHA_CUTOUT_REF) ? (tex2D(DamagedTextureSampler, i.MainTexUV.zw)) : (float4(1, 1, 1, 1));
     float  burnEdge = (dmg.a < COMMON_ALPHA_CUTOUT_REF) ? (0.0) : (saturate(0.8 - dmg.a));
     float3 emissive = float3(burnEdge * 2.0, 0.0, 0.0);
         #if defined(OBJ_ENABLE_POINTLIGHT_LOOP)
@@ -488,7 +540,7 @@ float4 PS_ObjLightPass(VSOutputObjLightPass i, float2 vpos : VPOS) : COLOR
     #else
     if (NumPointLights <= 0)
     {
-        return float4(0.0, 0.0, 0.0, 0.0);                           // Zero clip() so Hardware Stencil bit 2 is ALWAYS written
+        return float4(0, 0, 0, 0);                           // Zero clip() so Hardware Stencil bit 2 is ALWAYS written
     }
     float3 ptLight = EvaluateDeferredPointLights(uv, i.WorldPE);
     return float4(clamp(ptLight, 0.0, OBJ_PLIGHT_HDR_MAX), 1.0);
@@ -548,7 +600,7 @@ technique GBuffer
         PixelShader      = compile ps_3_0 PS_ObjGBuffer();
         FillMode         = SOLID;
         ZEnable          = true; ZFunc = 4; ZWriteEnable = true; CullMode = 2;
-        AlphaTestEnable  = false; AlphaBlendEnable = false; ColorWriteEnable = 15;
+        AlphaTestEnable  = false; AlphaBlendEnable = false; ColorWriteEnable = 15; ColorWriteEnable1 = 15;
         // StencilEnable intentionally omitted: C++ renderUnits/renderStructures writes bits 0..1, 3..6, 7 and resets StencilEnable=0
     }
 }
@@ -574,6 +626,29 @@ technique LightPass
         StencilEnable    = false;
     #endif
     }
+}
+#endif
+
+#if defined(OBJ_ENABLE_PROP_EMISSIVE) && defined(OBJ_HAS_LIGHTPASS)
+technique PropEmissive
+{
+    pass p0
+    {
+        VertexShader     = VS_Light_Arr[ VSchooserExpr() ];
+        PixelShader      = compile ps_3_0 PS_ObjLightPass();
+        ZEnable          = true; ZFunc = 3; ZWriteEnable = false; CullMode = 2;
+        AlphaTestEnable  = false; AlphaBlendEnable = true; SrcBlend = 2; DestBlend = 2; ColorWriteEnable = 15;
+    #if defined(OBJ_ENABLE_POINTLIGHT_LOOP)
+        StencilEnable    = true; StencilFunc = Always; StencilPass = Replace; StencilFail = Keep; StencilZFail = Keep;
+        StencilRef       = 4; StencilMask = 4; StencilWriteMask = 4;
+    #else
+        StencilEnable    = false;
+    #endif
+    }
+}
+#else
+technique PropEmissive
+{
 }
 #endif
 

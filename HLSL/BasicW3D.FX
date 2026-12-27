@@ -13,5 +13,4 @@ BasicW3D.FX — Simple Material (0/1/2-Bone, GBuffer + Emissive LightPass + Skip
   * Preserves exact parameter names (BlendMode, AlphaTestEnable, ColorEmissive, etc.).
 ============================================================================ */
 
-#define FORBID_FACTION_COLOR
 #include "DeferredBasicW3D.fxh"

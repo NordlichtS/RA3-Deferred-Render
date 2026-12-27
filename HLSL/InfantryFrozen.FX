@@ -3,7 +3,7 @@ InfantryFrozen.FX — Frozen 0/1/2-Bone Infantry (Flat-Normal Ice; Bone Alpha Cu
 [ALLOW_INCLUDE: NO - Standalone FX]
 
 - Purpose: Deferred 0/1/2-bone frozen infantry shell with bone-alpha 0.375 cutout.
-- Completed: Migrated to DeferredFrozen.fxh (0/1/2 bones, 0-pass LightPass, MatID = 4).
+- Completed: Migrated to DeferredFrozen.fxh (0/1/2 bones, 0-pass LightPass, MatID = 6).
 - Planned: Align ice parameters with unified G-Buffer/PBR specification.
 - Caveats: Local PointLights handled via TerrainPointLightMRT (Stencil bit 2 == 0).
 ============================================================================ */

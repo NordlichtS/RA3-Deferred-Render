@@ -10,10 +10,13 @@ DeferredFrozen.fxh — Faceted Crystalline Frozen Family (No Vertex Normals, Alw
   * Isolated zero-normal Frozen variants from Objects/Buildings/BasicW3D.
   * Kept SpecMap inside !FORBID_FACTION_COLOR so fxc DCE eliminates unused sampling.
   * Removed all ShroudTexture sampling.
+  * Replaced additive ice shell with linear-space alpha-blend LERP driven by
+    2x2 Bayer dither cutout + squared Fresnel opacity & fractal bump scaling.
 - Planned:
   * Fine-tune ice shell roughness/specularity against in-game PBR scenes.
 - Caveats:
   * InfantryFrozen.FX sets FROZEN_SINGLE_TEXTURE, FROZEN_MAX_BONES 2, FROZEN_DISABLE_POINTLIGHT_LOOP.
+  * Define FROZEN_GRAYSCALE_INNER before including to desaturate the inner layer (Building*Frozen.FX).
 ============================================================================ */
 
 #ifndef DEFERRED_FROZEN_FXH
@@ -50,18 +53,14 @@ static const float  FROZEN_FRACTAL_UV_SCALE      = 1.0 / 32.0; // Infantry  (van
 static const float  FROZEN_FRACTAL_UV_SCALE      = 1.0 / 64.0; // Objects Buildings  ( vanilla Objects.fxh 0.015)
 #endif
 
-static const float  FROZEN_FRACTAL_BUMP_SCALE    = 0.75;                     // Direct XY perturbation strength on normalized facet normal
-static const float  FROZEN_FACTION_NV_BIAS       = 0.25;                     // Lifts effNV on faction-colored regions to crack open ice shell
-static const float  FROZEN_FACTION_ICE_ATTEN     = 0.5;                     // Dampens ice overlay on faction-colored regions (retains 1-x)
-static const float  FROZEN_ICE_ADD_BASE          = 1.0;                      // Base ice shell linear additive weight
-static const float  FROZEN_ICE_ADD_RIM           = 1.5;                      // Grazing frost diffuse boost on ice shell pixels
-static const float  FROZEN_BASE_DARKEN           = 0.75;                     // Slightly darkens exposed/faction pixels while preserving hue
-static const float3 FROZEN_SHELL_PBR             = float3(0.75, 0.35, 0.05);   // Ice shell RT1 (spec, metal, linearRoughness)
-static const float3 FROZEN_BASE_PBR              = float3(0.4, 0.0, 0.1); // Exposed/faction RT1 (non-metallic, very glossy)
-static const float3 FROZEN_FWD_ICE_TINT          = float3(0.2, 0.4, 0.8);    // Minimal forward WaterReflection ice tint
-static const float3 FROZEN_ICE_UNDER_TINT_LINEAR = float3(0.6, 0.8, 1.0);    // Underlying cool glaze on ice shell pixels
-static const float3 FROZEN_ICE_ADD_LINEAR        = float3(0.1, 0.3, 0.5);    // Official Pass 1 linear ice diffuse (Objects.fxh)
-static const float4 FROZEN_DITHER_THRESH         = float4(0.9, 0.7, 0.6, 0.8); // 2x2 Bayer thresholds: (0,0)=.x, (1,0)=.y, (0,1)=.z, (1,1)=.w
+static const float  FROZEN_FRACTAL_BUMP_SCALE    = 0.75;   // Max XY perturbation strength on normalized facet normal at grazing rim
+static const float  FROZEN_FACTION_ICE_ATTEN     = 0.5;    // Dampens ice overlay on faction-colored regions in forward fallback
+static const float  FROZEN_BASE_DARKEN           = 0.75;   // Slightly darkens inner layer RT0 while preserving hue
+static const float3 FROZEN_SHELL_PBR             = float3(0.6, 0.2, 0.1); // Ice shell RT1 (spec, metal, linearRoughness)
+static const float3 FROZEN_BASE_PBR              = float3(0.4, 0.0, 0.2);  // Inner layer RT1 (non-metallic, glossy wet armor)
+static const float3 FROZEN_SHELL_COLOR_LINEAR    = float3(0.2, 0.4, 0.6); // Opaque ice shell linear albedo (LERP target, never additive)
+static const float3 FROZEN_FWD_ICE_TINT          = float3(0.4, 0.6, 0.8); // Minimal forward WaterReflection ice tint (Gamma 2.0 sRGB)
+static const float4 FROZEN_DITHER_THRESH         = float4(0.8, 0.6, 0.5, 0.7); // 2x2 Bayer thresholds: (0,0)=.x, (1,0)=.y, (0,1)=.z, (1,1)=.w
 
 
 // ============================================================================
@@ -85,8 +84,8 @@ sampler2D FractalNormalMapSampler
 
 #if defined(FROZEN_SINGLE_TEXTURE)
 
-float3 ColorDiffuse < string UIName = "Diffuse Material Color"; string UIWidget = "Color"; > = float3(1.0, 1.0, 1.0);
-texture Texture_0 < string UIName = "Base Texture"; >;
+float3 ColorDiffuse < string UIName = "ColorDiffuse"; string UIWidget = "Color"; > = float3(1, 1, 1);
+texture Texture_0 < string UIName = "Texture_0"; >;
 sampler2D Texture_0Sampler < string Texture = "Texture_0"; > = sampler_state
 {
     Texture = <Texture_0>; MinFilter = 2; MagFilter = 2; MipFilter = 2; MipMapLodBias = -1.0; AddressU = 1; AddressV = 1;
@@ -267,12 +266,12 @@ VSOutputFrozenShadow VS_FrozenShadow(VSInputFrozen i, uniform int BonePerVertex)
     float  vAlpha;
     TransformFrozenVertex(i, BonePerVertex, worldPos, vAlpha);
 
-    Out.Position    = mul(float4(worldPos, 1.0), ViewProjection);
+    Out.Position    = mul(float4(worldPos, 1), ViewProjection);
     Out.ClipZW      = Out.Position.zw;
 #if defined(SUPPORT_DAMAGE_TEXTURE)
     Out.MainTexUV   = float4(i.texcoord0.xy, i.texcoord1.xy);
 #else
-    Out.MainTexUV   = float4(i.texcoord0.xy, 0.0, 0.0);
+    Out.MainTexUV   = float4(i.texcoord0.xy, 0, 0);
 #endif
     Out.VertexAlpha = vAlpha;
     return Out;
@@ -284,56 +283,73 @@ VSOutputFrozenShadow VS_FrozenShadow(VSInputFrozen i, uniform int BonePerVertex)
 
 float4 PS_FrozenDefault(VSOutputFrozenForward i) : COLOR
 {
-    float factionMask = 0.0;
+    float  factionMask = 0;
+    float3 baseSrgb    = 0;
 #if defined(FROZEN_SINGLE_TEXTURE)
-    float3 baseSrgb = tex2D(Texture_0Sampler, i.MainTexUV.xy).rgb * ColorDiffuse;
+    baseSrgb           = tex2D(Texture_0Sampler, i.MainTexUV.xy).rgb * ColorDiffuse;
+    #if defined(FROZEN_GRAYSCALE_INNER)
+    baseSrgb           = dot(baseSrgb, COMMON_LUMA_WEIGHT).xxx;
+    #endif
 #else
     float4 dif      = tex2D(DiffuseTextureSampler, i.MainTexUV.xy);
-    float3 baseSrgb = dif.rgb;
+    baseSrgb        = dif.rgb;
+    #if defined(FROZEN_GRAYSCALE_INNER)
+    baseSrgb        = dot(baseSrgb, COMMON_LUMA_WEIGHT).xxx;
+    #endif
     #if !defined(FORBID_FACTION_COLOR)
     float4 spm      = tex2D(SpecMapSampler, i.MainTexUV.xy);
     factionMask     = saturate((spm.b - OBJ_FACTION_MASK_THRESHOLD) / (1.0 - OBJ_FACTION_MASK_THRESHOLD));
-    baseSrgb       *= lerp(float3(1.0, 1.0, 1.0), GetFactionColorSafe() * OBJ_FACTION_COLOR_BOOST, spm.b);
+    baseSrgb       *= lerp(1, GetFactionColorSafe() , spm.b);
     #endif
     #if defined(SUPPORT_DAMAGE_TEXTURE)
     float4 dmg      = tex2D(DamagedTextureSampler, i.MainTexUV.zw);
-    dmg             = lerp(dmg, float4(1.0, 1.0, 1.0, 1.0), i.VertexAlpha);
+    dmg             = lerp(dmg, float4(1, 1, 1, 1), i.VertexAlpha);
     clip(dif.a * dmg.a * OpacityOverride - COMMON_ALPHA_CUTOUT_REF);
     baseSrgb       *= dmg.rgb;
     #endif
 #endif
     float  factionDamp = 1.0 - factionMask * FROZEN_FACTION_ICE_ATTEN;
-    float  iceWeight   = GetFacetFresnelCheap(i.WorldPE) * factionDamp;
-    return EvaluateDeferredForwardMinimalPS(lerp(baseSrgb, FROZEN_FWD_ICE_TINT, iceWeight), i.WorldPE, OpacityOverride);
+    float  fresnel     = GetFacetFresnelCheap(i.WorldPE); //// 0 face-on -> 1 grazing
+    float  iceWeight   = fresnel * factionDamp;
+    return EvaluateDeferredForwardMinimalPS(
+        lerp(baseSrgb * FROZEN_BASE_DARKEN, FROZEN_FWD_ICE_TINT, iceWeight), 
+        i.WorldPE, OpacityOverride
+    );
 }
 
 GBufferMRTOut PS_FrozenGBuffer(VSOutputFrozenGBuffer i, float2 vpos : VPOS)
 {
-    float ndcDepth    = i.ClipZW.x / i.ClipZW.y;
-    float factionMask = 0.0;
+    float  ndcDepth    = i.ClipZW.x / i.ClipZW.y;
+    float  factionMask = 0;
+    float3 baseSrgb    = 0;
 #if defined(FROZEN_SINGLE_TEXTURE)
     clip(i.VertexAlpha * OpacityOverride - COMMON_ALPHA_CUTOUT_REF); // Bone-alpha cutout for skinned infantry
-    float  gray     = dot(tex2D(Texture_0Sampler, i.MainTexUV.xy).rgb * ColorDiffuse, COMMON_LUMA_WEIGHT);
-    float3 baseSrgb = gray.xxx;
+    baseSrgb = tex2D(Texture_0Sampler, i.MainTexUV.xy).rgb * ColorDiffuse;
+    #if defined(FROZEN_GRAYSCALE_INNER)
+    baseSrgb = dot(baseSrgb, COMMON_LUMA_WEIGHT).xxx;
+    #endif
 #else
     float4 dif   = tex2D(DiffuseTextureSampler, i.MainTexUV.xy);
     float  alpha = dif.a * OpacityOverride;
     #if defined(SUPPORT_DAMAGE_TEXTURE)
     float4 dmg = tex2D(DamagedTextureSampler, i.MainTexUV.zw);
-    dmg        = lerp(dmg, float4(1.0, 1.0, 1.0, 1.0), i.VertexAlpha);
+    dmg        = lerp(dmg, float4(1, 1, 1, 1), i.VertexAlpha);
     alpha     *= dmg.a;
     #else
     alpha     *= i.VertexAlpha;
     #endif
     clip(alpha - COMMON_ALPHA_CUTOUT_REF);
 
-    float gray = dot(dif.rgb, COMMON_LUMA_WEIGHT);
+    float3 innerRgb = dif.rgb;
+    #if defined(FROZEN_GRAYSCALE_INNER)
+    innerRgb        = dot(innerRgb, COMMON_LUMA_WEIGHT).xxx;
+    #endif
     #if !defined(FORBID_FACTION_COLOR)
     float4 spm      = tex2D(SpecMapSampler, i.MainTexUV.xy);
     factionMask     = saturate((spm.b - OBJ_FACTION_MASK_THRESHOLD) / (1.0 - OBJ_FACTION_MASK_THRESHOLD));
-    float3 baseSrgb = gray * lerp(float3(1.0, 1.0, 1.0), GetFactionColorSafe() * OBJ_FACTION_COLOR_BOOST, factionMask);
+    baseSrgb        = innerRgb * lerp(1, GetFactionColorSafe(), factionMask);
     #else
-    float3 baseSrgb = gray.xxx;
+    baseSrgb        = innerRgb;
     #endif
 
     #if defined(SUPPORT_DAMAGE_TEXTURE)
@@ -344,33 +360,34 @@ GBufferMRTOut PS_FrozenGBuffer(VSOutputFrozenGBuffer i, float2 vpos : VPOS)
     // Normalized screen-space faceted normal facing camera
     float3 viewDir = normalize(-i.WorldPE);
     float3 flatN   = normalize(cross(ddy(i.WorldPE), ddx(i.WorldPE)));
-    float  flatNV  = dot(flatN, viewDir);
+    float  flatNV  = dot(flatN, viewDir); //center 1 side 0
     flatN          = (flatNV < 0.0) ? (-flatN) : (flatN);
-    flatNV         = abs(flatNV);
+    flatNV         = saturate(abs(flatNV));                          // Clamp to [0, 1] against FP overshoot
 
-    // Direct XY perturbation from vertically projected global FXDistortionFractal (no tangent frame)
-    float3 worldPos = i.WorldPE + EyePosition;
-    float2 fracXY   = tex2D(FractalNormalMapSampler, worldPos.xy * FROZEN_FRACTAL_UV_SCALE).xy * 2.0 - 1.0;
-    float3 iceN     = normalize(flatN + float3(fracXY * FROZEN_FRACTAL_BUMP_SCALE, 0.0));
-
-    // 2x2 Bayer ordered dither creating crystalline crack/window pattern over grayscale + faction color
+    // 2x2 Bayer ordered dither creating crystalline crack holes + Fresnel^2 ice opacity ramp
     float2 p2          = step(0.25, frac(vpos * 0.5));
     float  ditherThres = lerp(
         lerp(FROZEN_DITHER_THRESH.x, FROZEN_DITHER_THRESH.y, p2.x),
         lerp(FROZEN_DITHER_THRESH.z, FROZEN_DITHER_THRESH.w, p2.x),
         p2.y
     );
-    float  effNV       = saturate(flatNV + factionMask * FROZEN_FACTION_NV_BIAS);
-    bool   isIceShell  = (effNV < ditherThres);
-    float  frostRim   = (1.0 - flatNV) * (1.0 - flatNV);
+    float  effNV      = saturate(flatNV + factionMask * 0.5 ); //center 1 side 0 , faction bigger
+    //bool   isIceShell = (effNV < ditherThres); // think side smaller than dither gate = is ice shell
+    float  shellAlpha = (effNV < ditherThres) ? (1 - effNV * effNV) : (0); //center 0 side 1, more side
+    //    float  shellAlpha = (isIceShell) ? (lerp(FROZEN_ICE_MIN_ALPHA, 1.0, fresnelSq)) : (0.0);
 
-    float3 baseLinear = baseSrgb * baseSrgb;
-    float3 shellSrgb  = sqrt(max(baseLinear * FROZEN_ICE_UNDER_TINT_LINEAR + FROZEN_ICE_ADD_LINEAR * (FROZEN_ICE_ADD_BASE + FROZEN_ICE_ADD_RIM * frostRim), 0.0));
-    float3 crackSrgb  = baseSrgb * FROZEN_BASE_DARKEN;
 
-    float3 outSrgb    = (isIceShell) ? (shellSrgb)        : (crackSrgb);
-    float3 outPBR     = (isIceShell) ? (FROZEN_SHELL_PBR) : (FROZEN_BASE_PBR);
-    float3 outNormal  = (isIceShell) ? (iceN)             : (flatN);
+    // Direct XY perturbation from vertically projected global FXDistortionFractal (weak in center, strong at rim, 0 in cracks)
+    float3 worldPos  = i.WorldPE + EyePosition;
+    float2 fracXY    = tex2D(FractalNormalMapSampler, worldPos.xy * FROZEN_FRACTAL_UV_SCALE).xy * 2.0 - 1.0;
+    float3 outNormal = flatN + float3(fracXY * (FROZEN_FRACTAL_BUMP_SCALE * shellAlpha), 0.0);
+
+    // Linear-space alpha-blend LERP between inner layer and outer ice shell (zero additive blowout)
+    float3 innerSrgb   = baseSrgb * FROZEN_BASE_DARKEN;
+    float3 innerLinear = innerSrgb * innerSrgb;
+    float3 outLinear   = lerp(innerLinear, FROZEN_SHELL_COLOR_LINEAR, shellAlpha);
+    float3 outSrgb     = sqrt(max(outLinear, 0.0));
+    float3 outPBR      = lerp(FROZEN_BASE_PBR, FROZEN_SHELL_PBR, shellAlpha);
 
     return EncodeGBufferStandard(
         outSrgb, i.TintSrgb, outNormal, outPBR.x, outPBR.y, outPBR.z, EncodeGBufferMatID(FROZEN_MAT_ID), ndcDepth
@@ -382,7 +399,7 @@ float4 PS_FrozenLightPass(VSOutputFrozenLightPass i, float2 vpos : VPOS) : COLOR
 {
     if (NumPointLights <= 0)
     {
-        return float4(0.0, 0.0, 0.0, 0.0);                 // Zero clip() so Hardware Stencil bit 2 is ALWAYS written
+        return float4(0, 0, 0, 0);                 // Zero clip() so Hardware Stencil bit 2 is ALWAYS written
     }
     float2 uv      = (vpos + 0.5) / FrameBufferSize;
     float3 ptLight = EvaluateDeferredPointLights(uv, i.WorldPE);
@@ -396,7 +413,7 @@ float4 PS_FrozenShadow(VSOutputFrozenShadow i) : COLOR
     clip(i.VertexAlpha * OpacityOverride - COMMON_ALPHA_CUTOUT_REF);
 #elif defined(SUPPORT_DAMAGE_TEXTURE)
     float4 dmg   = tex2D(DamagedTextureSampler, i.MainTexUV.zw);
-    dmg          = lerp(dmg, float4(1.0, 1.0, 1.0, 1.0), i.VertexAlpha);
+    dmg          = lerp(dmg, float4(1, 1, 1, 1), i.VertexAlpha);
     float  alpha = tex2D(DiffuseTextureSampler, i.MainTexUV.xy).a * dmg.a * OpacityOverride;
     clip(alpha - COMMON_ALPHA_CUTOUT_REF);
 #endif
@@ -449,7 +466,7 @@ technique GBuffer
         PixelShader      = compile ps_3_0 PS_FrozenGBuffer();
         FillMode         = SOLID;
         ZEnable          = true; ZFunc = 4; ZWriteEnable = true; CullMode = 2;
-        AlphaTestEnable  = false; AlphaBlendEnable = false; ColorWriteEnable = 15;
+        AlphaTestEnable  = false; AlphaBlendEnable = false; ColorWriteEnable = 15; ColorWriteEnable1 = 15;
         // StencilEnable intentionally omitted: C++ renderUnits/renderStructures writes bits 0..1, 3..6, 7 and resets StencilEnable=0
     }
 }
@@ -472,6 +489,10 @@ technique LightPass
     }
 }
 #endif
+
+technique PropEmissive
+{
+}
 
 technique Skip
 {

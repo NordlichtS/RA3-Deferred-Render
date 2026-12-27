@@ -113,6 +113,10 @@ technique LightPass
 {
 }
 
+technique PropEmissive
+{
+}
+
 technique Skip
 {
 }

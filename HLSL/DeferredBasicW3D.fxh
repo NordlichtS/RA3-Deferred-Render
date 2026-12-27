@@ -4,19 +4,24 @@ DeferredBasicW3D.fxh — Single-Texture 0/1/2-Bone BasicW3D & Infantry Family
 
 - Purpose:
   Unified BasicW3D deferred shader (single Texture_0, no tangent frame, 0/1/2-bone
-  soft skinning, ColorSpecular/Shininess in G-Buffer, BlendMode/Emissive preshader
-  routing, optional faction recoloring for Infantry, and 0 PointLight loops).
+  soft skinning, ColorSpecular/Shininess in G-Buffer, 8-entry DepthWrite x BlendMode
+  routing table, VS cloud sampling with dual-float4 forward packing for exact PS sun
+  terminator, opt-in UseRecolorColors, constant faction recolor for Infantry,
+  zero PointLight loops, zero Shroud sampling).
 - Completed:
-  * Restored full BasicW3D material params, BlendMode routing, and faction-tinted
-    emissive/additive LightPass for Infantry.FX.
-  * Removed all ShroudTexture sampling (Shroud applies solely in DeferredSunAmbient.FX).
-  * Converted style macros to static const and hoisted MapBasicW3DMaterialToGBuffer
-    (specularity + linearRoughness) into VS_BasicGBuffer via TEXCOORD3.
+  * Added ColorAmbient and UseRecolorColors (default false; Infantry.FX stays constant recolor).
+  * Restored linear material colors (only Texture_0.rgb is Gamma 2.0 squared).
+  * Implemented 8-entry (DepthWriteEnable x BlendMode 0..3) table with BlendMode==3 hidden,
+    Bayer Dither G-Buffer path for (DW=1, BM=1), forced ZWrite=false for Additive,
+    explicit GBuffer RenderStates, official ExpressionEvaluator="BasicW3D" for Default,
+    and unified LightPass + PropEmissive techniques (zero Skip overrides in ingame.scrapeo).
+  * Moved AlphaTestEnable clip inside PS; VS samples CloudTextureSampler and packs
+    AmbRGB_Alpha + SunRGB_Lambert (unclamped signed N.L for exact PS terminator).
 - Planned:
   * Calibrate BASICW3D_SPEC_SCALE & roughness range against in-game PBR scenes.
 - Caveats:
   * Never declare SpecMap, NormalMap, ShroudTexture, or GBuffer0..2 samplers here.
-  * LightPass keeps StencilEnable = false so opaque pixels receive TerrainPointLightMRT.
+  * LightPass/PropEmissive keep StencilEnable = false so opaque receives TerrainPointLightMRT.
   * Skip-list constants (OpacityOverride etc.) must not be used in pass states/preshaders.
 ============================================================================ */
 
@@ -34,23 +39,26 @@ DeferredBasicW3D.fxh — Single-Texture 0/1/2-Bone BasicW3D & Infantry Family
 #define BASICW3D_MAT_ID COMMON_MATID_BASIC_NEUTRAL
 #endif
 
-static const float BASICW3D_SHININESS_MAX = 64;                  // Max vanilla BasicW3D shininess
-static const float BASICW3D_ROUGHNESS_MAX = 1.0;                    // Perceptual roughness at Shininess = 0
-static const float BASICW3D_ROUGHNESS_MIN = 0.25;                   // Perceptual roughness at Shininess = 100
-static const float BASICW3D_SPEC_SCALE    = 0.8;                    // ColorSpecular luma -> RT1.r scale
+static const float BASICW3D_SHININESS_MAX = 64.0; // Reference Blinn-Phong shininess ceiling
+static const float BASICW3D_ROUGHNESS_MIN = 0.2;  // Linear roughness at Shininess >= 64 (~sqrt(3/64))
 
 // Maps global BasicW3D ColorSpecular & Shininess to G-Buffer RT1 (specularity, linearRoughness)
 float2 MapBasicW3DMaterialToGBuffer(float3 colorSpecular, float shininess)
 {
-    float specularity         = saturate(dot(colorSpecular, COMMON_LUMA_WEIGHT) * BASICW3D_SPEC_SCALE);
-    float perceptualRoughness = lerp(BASICW3D_ROUGHNESS_MAX, BASICW3D_ROUGHNESS_MIN, saturate(shininess / BASICW3D_SHININESS_MAX));
-    float linearRoughness     = perceptualRoughness * perceptualRoughness;
+    float specLuma        = saturate(dot(colorSpecular, COMMON_LUMA_WEIGHT));
+    float specularity     = lerp(specLuma, 1.0, specLuma) * 0.5;
+    float shineNorm       = saturate(shininess * (1.0 / BASICW3D_SHININESS_MAX));
+    float linearRoughness = lerp(1.0, BASICW3D_ROUGHNESS_MIN, lerp(shineNorm, 1.0, shineNorm));
     return float2(specularity, linearRoughness);
 }
 
 // ============================================================================
-// Material Parameters & Single Base Sampler (Zero Anisotropy, MipMapLodBias = -1.0)
+// Material Parameters & Samplers (Zero Anisotropy, Zero Shroud)
 // ============================================================================
+
+float3 ColorAmbient
+<   string UIName = "ColorAmbient";
+    string UIWidget = "Color"; > = float3(1.0, 1.0, 1.0);
 
 float3 ColorDiffuse
 <   string UIName = "ColorDiffuse";
@@ -65,23 +73,24 @@ float3 ColorEmissive
     string UIWidget = "Color"; > = float3(0.0, 0.0, 0.0);
 
 float  Shininess
-<   string UIName = "Shininess (exponent)";
+<   string UIName = "Shininess";
     string UIWidget = "Slider";
     float  UIMax = 100.0; > = 1.0;
 
 //#if defined(BASICW3D_SUPPORT_HDR)
 float  HDRMultiplier
-<   string UIName = "HDR Multiplier";
+<   string UIName = "HDRMultiplier";
     string UIWidget = "Slider";
     float  UIMax = 100.0; > = 1.0;
 //#endif
 
-bool   DepthWriteEnable < string UIName = "Depth Write Enable"; > = true;
-bool   AlphaTestEnable  < string UIName = "Alpha Test Enable"; >  = false;
-bool   CullingEnable    < string UIName = "Culling Enable"; >     = true;
-int    BlendMode        < string UIName = "Blend mode (0: opaque, 1: alpha, 2: additive)"; int UIMin = 0; int UIMax = 2; > = 0;
+bool   UseRecolorColors < string UIName = "UseRecolorColors(House Color)"; > = false;
+bool   DepthWriteEnable < string UIName = "DepthWriteEnable"; > = true;
+bool   AlphaTestEnable  < string UIName = "AlphaTestEnable"; >  = false;
+bool   CullingEnable    < string UIName = "CullingEnable"; >     = true;
+int    BlendMode        < string UIName = "BlendMode(0=opaque/1=alpha/2=add)"; int UIMin = 0; int UIMax = 3; > = 0;
 
-texture Texture_0 < string UIName = "Base Texture"; >;
+texture Texture_0 < string UIName = "Texture_0"; >;
 sampler2D Texture_0Sampler < string Texture = "Texture_0"; > = sampler_state
 {
     Texture       = <Texture_0>;
@@ -91,6 +100,21 @@ sampler2D Texture_0Sampler < string Texture = "Texture_0"; > = sampler_state
     MipMapLodBias = -1.0;
     AddressU      = 1;
     AddressV      = 1;
+};
+
+texture CloudTexture
+<   string UIWidget = "None";
+    string SasBindAddress = "Terrain.Cloud.Texture"; >;
+sampler2D CloudTextureSampler
+<   string Texture = "CloudTexture";
+    string SasBindAddress = "Terrain.Cloud.Texture"; > = sampler_state
+{
+    Texture   = <CloudTexture>;
+    MinFilter = 2;
+    MagFilter = 2;
+    MipFilter = 2;
+    AddressU  = 1;
+    AddressV  = 1;
 };
 
 // ============================================================================
@@ -111,28 +135,20 @@ struct VSInputBasic
 
 struct VSOutputBasicForward
 {
-    float4 Position    : POSITION;
-    float2 TexCoord0   : TEXCOORD0;
-    float3 WorldN      : TEXCOORD1;
-    float4 VertexColor : TEXCOORD2;
+    float4 Position       : POSITION;
+    float2 TexCoord0      : TEXCOORD0;
+    float4 AmbRGB_Alpha   : TEXCOORD1; // rgb: (Emissive + Ambient*ColorAmbient + AccentAvg*ColorDiffuse)*vtx*Tint*HDR, a: vtxA*boneA*OpacityOverride
+    float4 SunRGB_Lambert : TEXCOORD2; // rgb: SunColor*cloudLin*ColorDiffuse*vtx*Tint*HDR, w: signed dot(unitN, L0)
 };
 
 struct VSOutputBasicGBuffer
 {
-    float4 Position  : POSITION;
-    float2 TexCoord0 : TEXCOORD0;
-    float3 WorldN    : TEXCOORD1;
-    float2 ClipZW    : TEXCOORD2;
+    float4 Position     : POSITION;
+    float2 TexCoord0    : TEXCOORD0;
+    float3 WorldN       : TEXCOORD1;
+    float2 ClipZW       : TEXCOORD2;
     float3 OpacitySpecR : TEXCOORD3; // x: opacity, y: specularity, z: linearRoughness
-    float3 TintSrgb  : COLOR0;
-};
-
-struct VSOutputBasicLightPass
-{
-    float4 Position    : POSITION;
-    float2 TexCoord0   : TEXCOORD0;
-    float4 VertexColor : TEXCOORD1;
-    float  Opacity     : TEXCOORD2;
+    float3 TintSrgb     : COLOR0;
 };
 
 struct VSOutputBasicShadow
@@ -197,10 +213,21 @@ void TransformBasicVertex(
 }
 
 // ============================================================================
-// Vertex Shaders (Default, GBuffer, LightPass, Shadow/Depth + Skip Variants)
+// Vertex Shaders (Default/Forward, GBuffer, Emissive LightPass, Shadow/Depth + Skip)
 // ============================================================================
 
-// Pure Forward Default Vertex Shader (no Shroud, no VS point-light loops)
+// Forward Skip Vertex Shader (hides reserved BlendMode == 3 or skipped LightPass draws)
+VSOutputBasicForward VS_BasicSkipForward()
+{
+    VSOutputBasicForward Out;
+    Out.Position       = float4(0.0, 0.0, -2.0, 1.0);                // Behind near plane -> zero rasterization
+    Out.TexCoord0      = float2(0.0, 0.0);
+    Out.AmbRGB_Alpha   = float4(0.0, 0.0, 0.0, 0.0);
+    Out.SunRGB_Lambert = float4(0.0, 0.0, 0.0, 0.0);
+    return Out;
+}
+
+// Forward Default / Non-GBuffer LightPass VS (samples CloudTexture in VS, packs two float4s for exact PS terminator)
 VSOutputBasicForward VS_BasicDefault(VSInputBasic i, uniform int BonePerVertex)
 {
     VSOutputBasicForward Out;
@@ -209,23 +236,67 @@ VSOutputBasicForward VS_BasicDefault(VSInputBasic i, uniform int BonePerVertex)
     float  boneAlpha;
     TransformBasicVertex(i, BonePerVertex, true, worldPos, worldN, boneAlpha);
 
-    Out.Position    = mul(float4(worldPos, 1.0), ViewProjection);
-    Out.TexCoord0   = i.texcoord0.xy;
-    Out.WorldN      = worldN;
-    Out.VertexColor = float4(i.color0.rgb, i.color0.a * boneAlpha * OpacityOverride);
+    float4 worldPos4 = float4(worldPos, 1.0);
+    float3 unitN     = normalize(worldN);
+
+    float3 cloudSrgb = tex2Dlod(CloudTextureSampler, float4(GetCloudUV(worldPos4), 0.0, 0.0)).rgb;
+    float3 cloudLin  = cloudSrgb * cloudSrgb;
+
+    float  sunNdotL  = dot(unitN, DirectionalLight[0].Direction);    // Signed Lambert for exact PS terminator
+    float3 accentAvg = 0.5 * (
+        DirectionalLight[1].Color * (dot(unitN, DirectionalLight[1].Direction) * 0.5 + 0.5) +
+        DirectionalLight[2].Color * (dot(unitN, DirectionalLight[2].Direction) * 0.5 + 0.5)
+    );
+
+#if defined(BASICW3D_SUPPORT_HDR)
+    float  hdrMult = HDRMultiplier;
+#else
+    float  hdrMult = 1.0;
+#endif
+    float3 vtxTint = i.color0.rgb * TintColor * hdrMult;
+    float3 ambRgb  = (ColorEmissive + AmbientLightColor * ColorAmbient + accentAvg * ColorDiffuse) * vtxTint;
+    float3 sunRgb  = (DirectionalLight[0].Color * cloudLin) * ColorDiffuse * vtxTint;
+
+    Out.Position       = mul(worldPos4, ViewProjection);
+    Out.TexCoord0      = i.texcoord0.xy;
+    Out.AmbRGB_Alpha   = float4(ambRgb, i.color0.a * boneAlpha * OpacityOverride);
+    Out.SunRGB_Lambert = float4(sunRgb, sunNdotL);
     return Out;
 }
 
-// G-Buffer Skip Vertex Shader (clips non-depth-writing or additive draws with zero bone work)
+// Emissive-Only LightPass VS for objects already in G-Buffer (no cloud fetch, ZFunc=EQUAL)
+VSOutputBasicForward VS_BasicLightPassEmissive(VSInputBasic i, uniform int BonePerVertex)
+{
+    VSOutputBasicForward Out;
+    float3 worldPos;
+    float3 dummyN;
+    float  boneAlpha;
+    TransformBasicVertex(i, BonePerVertex, false, worldPos, dummyN, boneAlpha);
+
+#if defined(BASICW3D_SUPPORT_HDR)
+    float  hdrMult = HDRMultiplier;
+#else
+    float  hdrMult = 1.0;
+#endif
+    float3 emissiveRgb = ColorEmissive * i.color0.rgb * TintColor * hdrMult;
+
+    Out.Position       = mul(float4(worldPos, 1.0), ViewProjection); // Bit-exact depth matching GBuffer
+    Out.TexCoord0      = i.texcoord0.xy;
+    Out.AmbRGB_Alpha   = float4(emissiveRgb, i.color0.a * boneAlpha * OpacityOverride);
+    Out.SunRGB_Lambert = float4(0.0, 0.0, 0.0, 0.0);
+    return Out;
+}
+
+// G-Buffer Skip Vertex Shader (clips non-GBuffer or reserved BlendMode == 3 draws with zero bone work)
 VSOutputBasicGBuffer VS_BasicSkipGBuffer()
 {
     VSOutputBasicGBuffer Out;
-    Out.Position  = float4(0.0, 0.0, -2.0, 1.0);                     // Behind near plane -> zero rasterization
-    Out.TexCoord0 = float2(0.0, 0.0);
-    Out.WorldN    = float3(0.0, 0.0, 1.0);
-    Out.ClipZW    = float2(0.0, 1.0);
+    Out.Position     = float4(0.0, 0.0, -2.0, 1.0);                  // Behind near plane -> zero rasterization
+    Out.TexCoord0    = float2(0.0, 0.0);
+    Out.WorldN       = float3(0.0, 0.0, 1.0);
+    Out.ClipZW       = float2(0.0, 1.0);
     Out.OpacitySpecR = float3(0.0, 0.0, 1.0);
-    Out.TintSrgb  = float3(0.0, 0.0, 0.0);
+    Out.TintSrgb     = float3(0.0, 0.0, 0.0);
     return Out;
 }
 
@@ -249,34 +320,7 @@ VSOutputBasicGBuffer VS_BasicGBuffer(VSInputBasic i, uniform int BonePerVertex)
     return Out;
 }
 
-// LightPass Skip Vertex Shader (zero-cost skip for unlit opaque meshes)
-VSOutputBasicLightPass VS_BasicSkipLightPass()
-{
-    VSOutputBasicLightPass Out;
-    Out.Position    = float4(0.0, 0.0, -2.0, 1.0);
-    Out.TexCoord0   = float2(0.0, 0.0);
-    Out.VertexColor = float4(0.0, 0.0, 0.0, 0.0);
-    Out.Opacity     = 0.0;
-    return Out;
-}
-
-// LightPass Vertex Shader (handles emissive opaque & non-deferred transparent/additive shells)
-VSOutputBasicLightPass VS_BasicLightPass(VSInputBasic i, uniform int BonePerVertex)
-{
-    VSOutputBasicLightPass Out;
-    float3 worldPos;
-    float3 dummyN;
-    float  boneAlpha;
-    TransformBasicVertex(i, BonePerVertex, false, worldPos, dummyN, boneAlpha);
-
-    Out.Position    = mul(float4(worldPos, 1.0), ViewProjection);    // Bit-exact depth matching GBuffer
-    Out.TexCoord0   = i.texcoord0.xy;
-    Out.VertexColor = i.color0;
-    Out.Opacity     = i.color0.a * boneAlpha * OpacityOverride;
-    return Out;
-}
-
-// ShadowMap / DepthMap Skip Vertex Shader (vs_2_0, skips additive meshes)
+// ShadowMap / DepthMap Skip Vertex Shader (vs_2_0, skips additive & BlendMode == 3 meshes)
 VSOutputBasicShadow VS_BasicSkipShadow()
 {
     VSOutputBasicShadow Out;
@@ -305,11 +349,22 @@ VSOutputBasicShadow VS_BasicShadow(VSInputBasic i, uniform int BonePerVertex)
 }
 
 // ============================================================================
-// Pixel Shaders (Default, GBuffer, LightPass, Shadow/Depth)
+// Pixel Shaders (Default/Forward, GBuffer, Emissive LightPass, Shadow/Depth)
 // ============================================================================
 
-// Pure Forward Pixel Shader (no Shroud, PS clip for FP16 AlphaTest)
-float4 PS_BasicDefault(VSOutputBasicForward i, uniform bool enableAlphaTest, uniform bool recolorEnable) : COLOR
+// Applies faction recolor mask (Texture_0.a); opt-in UseRecolorColors desaturates masked pixels before tinting
+float3 ApplyBasicRecolor(float3 baseSrgb, float maskAlpha)
+{
+    float3 factionTint = GetFactionColorSafe() * OBJ_FACTION_COLOR_BOOST;
+#if defined(BASICW3D_SUPPORT_RECOLOR)
+    return baseSrgb * lerp(float3(1.0, 1.0, 1.0), factionTint, maskAlpha);
+#else
+    return lerp(baseSrgb, dot(baseSrgb, COMMON_LUMA_WEIGHT) * factionTint, maskAlpha);
+#endif
+}
+
+// Shared Forward Pixel Shader (zero Shroud, zero PointLight loop, exact PS sun terminator, PS AlphaTest clip)
+float4 PS_BasicDefault(VSOutputBasicForward i, uniform bool recolorEnable) : COLOR
 {
     float4 tex      = tex2D(Texture_0Sampler, i.TexCoord0);
     float  texAlpha = tex.a;
@@ -317,37 +372,26 @@ float4 PS_BasicDefault(VSOutputBasicForward i, uniform bool enableAlphaTest, uni
 
     if (recolorEnable)
     {
-        baseSrgb *= lerp(float3(1.0, 1.0, 1.0), GetFactionColorSafe() * OBJ_FACTION_COLOR_BOOST, tex.a);
+        baseSrgb = ApplyBasicRecolor(baseSrgb, tex.a);
         texAlpha  = 1.0;                                             // Texture_0.a is recolor mask, not opacity
     }
 
-    float alpha = texAlpha * i.VertexColor.a;
-    if (enableAlphaTest)
+    float alpha = texAlpha * i.AmbRGB_Alpha.a;
+    if (AlphaTestEnable)
     {
         clip(alpha - COMMON_ALPHA_CUTOUT_REF);
     }
 
-    float3 texLinear      = baseSrgb * baseSrgb;                     // Gamma 2.0 linearization (pure diffuse)
-    float3 vtxLinear      = i.VertexColor.rgb * i.VertexColor.rgb;
-    float3 tintLinear     = TintColor * TintColor;
-    float3 surfaceLinear  = texLinear * vtxLinear * tintLinear;
-    float3 diffuseLinear  = (ColorDiffuse * ColorDiffuse) * surfaceLinear;
-    float3 emissiveLinear = (ColorEmissive * ColorEmissive) * surfaceLinear;
-
-    float3 worldN         = normalize(i.WorldN);
-    float3 lit            = emissiveLinear + diffuseLinear * EvaluateSimpleForwardDiffuseLight(worldN);
-#if defined(BASICW3D_SUPPORT_HDR)
-    lit *= HDRMultiplier;
-#endif
+    float3 texLinear = baseSrgb * baseSrgb;                          // Gamma 2.0 linearization (texture only)
+    float3 lit       = (i.AmbRGB_Alpha.rgb + i.SunRGB_Lambert.rgb * saturate(i.SunRGB_Lambert.w)) * texLinear;
     return float4(max(lit, 0.0), saturate(alpha));
 }
 
-// G-Buffer 4-MRT Pixel Shader (zero PS sqrt; compile-time specialized for recolor, alpha-test & Bayer dither)
+// G-Buffer 4-MRT Pixel Shader (zero PS sqrt; RT0.a always 1.0; Dither ignores AlphaTestEnable)
 GBufferMRTOut PS_BasicGBuffer(
     VSOutputBasicGBuffer i,
     float2               vpos : VPOS,
     uniform bool         enableDither,
-    uniform bool         enableAlphaTest,
     uniform bool         recolorEnable
 )
 {
@@ -358,13 +402,16 @@ GBufferMRTOut PS_BasicGBuffer(
     if (recolorEnable)
     {
         // Texture_0.a is faction recolor mask only; preserve bone/vertex cutout
-        baseSrgb *= lerp(float3(1.0, 1.0, 1.0), GetFactionColorSafe() * OBJ_FACTION_COLOR_BOOST, tex.a);
+        baseSrgb = ApplyBasicRecolor(baseSrgb, tex.a);
         texAlpha  = 1.0;
-        clip(i.OpacitySpecR.x - COMMON_ALPHA_CUTOUT_REF);            // Hide zero-alpha skinned sub-meshes
+        if (!enableDither)
+        {
+            clip(i.OpacitySpecR.x - COMMON_ALPHA_CUTOUT_REF);        // Hide zero-alpha skinned sub-meshes
+        }
     }
-    else
+    else if (!enableDither)
     {
-        if (enableAlphaTest)
+        if (AlphaTestEnable)
         {
             clip(texAlpha * i.OpacitySpecR.x - COMMON_ALPHA_CUTOUT_REF);
         }
@@ -372,7 +419,7 @@ GBufferMRTOut PS_BasicGBuffer(
 
     if (enableDither)
     {
-        clip(texAlpha * i.OpacitySpecR.x - ComputeBayer4x4(vpos));   // Ordered 4x4 Bayer dither for BlendMode == 1
+        clip(texAlpha * i.OpacitySpecR.x - ComputeBayer4x4(vpos));   // Ordered 4x4 Bayer dither for (DW=1, BM=1)
     }
 
     float ndcDepth = i.ClipZW.x / i.ClipZW.y;
@@ -381,56 +428,30 @@ GBufferMRTOut PS_BasicGBuffer(
     );
 }
 
-// Emissive & Transparent/Additive LightPass Pixel Shader (zero PointLight, zero Stencil write)
-float4 PS_BasicLightPass(
-    VSOutputBasicLightPass i,
-    uniform bool           isOpaqueInGBuffer,
-    uniform bool           enableAlphaTest,
-    uniform bool           recolorEnable
-) : COLOR
+// Emissive-Only LightPass Pixel Shader for objects already in G-Buffer (ZFunc=EQUAL, zero Stencil write)
+float4 PS_BasicLightPassEmissive(VSOutputBasicForward i, uniform bool recolorEnable) : COLOR
 {
     float4 tex      = tex2D(Texture_0Sampler, i.TexCoord0);
-    float  texAlpha = tex.a;
     float3 baseSrgb = tex.rgb;
 
     if (recolorEnable)
     {
-        baseSrgb *= lerp(float3(1.0, 1.0, 1.0), GetFactionColorSafe() * OBJ_FACTION_COLOR_BOOST, tex.a);
-        texAlpha  = 1.0;
+        baseSrgb = ApplyBasicRecolor(baseSrgb, tex.a);
     }
 
-    float alpha = texAlpha * i.Opacity;
-    if (enableAlphaTest)
-    {
-        clip(alpha - COMMON_ALPHA_CUTOUT_REF);
-    }
-
-    float3 texLinear      = baseSrgb * baseSrgb;
-    float3 vertexLinear   = i.VertexColor.rgb * i.VertexColor.rgb;
-    float3 emissiveLinear = ColorEmissive * ColorEmissive;
-    float3 diffuseLinear  = ColorDiffuse * ColorDiffuse;
-#if defined(BASICW3D_SUPPORT_HDR)
-    float  hdrMult        = HDRMultiplier;
-#else
-    float  hdrMult        = 1.0;
-#endif
-
-    float3 outColor = (isOpaqueInGBuffer)
-        ? (emissiveLinear * texLinear * vertexLinear * hdrMult)
-        : ((emissiveLinear + diffuseLinear) * texLinear * vertexLinear * alpha * hdrMult);
-
-    return float4(max(outColor, 0.0), 1.0);
+    float3 texLinear = baseSrgb * baseSrgb;
+    return float4(max(i.AmbRGB_Alpha.rgb * texLinear, 0.0), 1.0);
 }
 
 // ShadowMap / DepthMap Pixel Shader (vs_2_0 / ps_2_0)
-float4 PS_BasicShadow(VSOutputBasicShadow i, uniform bool enableAlphaTest, uniform bool recolorEnable) : COLOR
+float4 PS_BasicShadow(VSOutputBasicShadow i, uniform bool recolorEnable) : COLOR
 {
     float opacity = i.Opacity;
     if (!recolorEnable)
     {
         opacity *= tex2D(Texture_0Sampler, i.TexCoord0).a;           // Recolor masks use Texture_0.a for faction color
     }
-    if (enableAlphaTest)
+    if (AlphaTestEnable || (BlendMode == 1))
     {
         clip(opacity - COMMON_ALPHA_CUTOUT_REF);
     }
@@ -438,68 +459,103 @@ float4 PS_BasicShadow(VSOutputBasicShadow i, uniform bool enableAlphaTest, unifo
 }
 
 // ============================================================================
-// Shared BlendMode / Emissive Preshader Expressions & Shader Arrays
+// 8-Entry (DepthWriteEnable x BlendMode 0..3) Preshader Tables & Expressions
+//   idx = (DepthWriteEnable ? 4 : 0) + clamp(BlendMode, 0, 3)
+//   0: DW=0, BM=0 (GBuffer + Emissive EQ)  | 4: DW=1, BM=0 (GBuffer + Emissive EQ)
+//   1: DW=0, BM=1 (Forward Alpha LE)       | 5: DW=1, BM=1 (GBuffer Dither + Emissive EQ)
+//   2: DW=0, BM=2 (Forward Additive LE)    | 6: DW=1, BM=2 (Forward Additive LE, ZWrite=0)
+//   3: DW=0, BM=3 (Reserved -> Hidden)     | 7: DW=1, BM=3 (Reserved -> Hidden)
 // ============================================================================
+
+int BasicW3D_StateIndex()
+{
+    return (DepthWriteEnable ? 4 : 0) + clamp(BlendMode, 0, 3);
+}
+
+bool BasicW3D_IsInGBuffer()
+{
+    return (BlendMode == 0) || ((BlendMode == 1) && DepthWriteEnable);
+}
+
+bool BasicW3D_IsRecolorEnabled()
+{
+#if defined(BASICW3D_SUPPORT_RECOLOR)
+    return HasRecolorColors;                                         // Infantry.FX: always faction-colored when active
+#else
+    return (HasRecolorColors && UseRecolorColors);                   // BasicW3D*: opt-in via UseRecolorColors (default false)
+#endif
+}
 
 int BasicW3D_DefaultVSExpr()
 {
-    return clamp(NumJointsPerVertex, 0, 2);
+    return (BlendMode == 3) ? (0) : (1 + clamp(NumJointsPerVertex, 0, 2));
 }
 
 int BasicW3D_GBufferVSExpr()
 {
-    return (DepthWriteEnable && (BlendMode != 2)) ? (1 + clamp(NumJointsPerVertex, 0, 2)) : (0);
+    return BasicW3D_IsInGBuffer() ? (1 + clamp(NumJointsPerVertex, 0, 2)) : (0);
 }
 
 int BasicW3D_LightPassVSExpr()
 {
-    return (DepthWriteEnable && (BlendMode != 2) && (dot(ColorEmissive, ColorEmissive) <= 0.0))
+    return (BlendMode == 3)
         ? (0)
-        : (1 + clamp(NumJointsPerVertex, 0, 2));
+        : (BasicW3D_IsInGBuffer()
+            ? ((dot(ColorEmissive, ColorEmissive) <= 0.0) ? (0) : (1 + clamp(NumJointsPerVertex, 0, 2)))
+            : (4 + clamp(NumJointsPerVertex, 0, 2)));
 }
 
 int BasicW3D_ShadowVSExpr()
 {
-    return (BlendMode == 2) ? (0) : (1 + clamp(NumJointsPerVertex, 0, 2));
+    return ((BlendMode == 2) || (BlendMode == 3)) ? (0) : (1 + clamp(NumJointsPerVertex, 0, 2));
 }
 
 int BasicW3D_DefaultPSExpr()
 {
-#if defined(BASICW3D_SUPPORT_RECOLOR)
-    return ((AlphaTestEnable) ? (1) : (0)) + ((HasRecolorColors) ? (2) : (0));
-#else
-    return (AlphaTestEnable) ? (1) : (0);
-#endif
+    return BasicW3D_IsRecolorEnabled() ? (1) : (0);
 }
 
 int BasicW3D_GBufferPSExpr()
 {
-    int idx = ((BlendMode == 1) ? (1) : (0)) + ((AlphaTestEnable) ? (2) : (0));
-#if defined(BASICW3D_SUPPORT_RECOLOR)
-    idx += (HasRecolorColors) ? (4) : (0);
-#endif
-    return idx;
+    return (((BlendMode == 1) && DepthWriteEnable) ? (1) : (0))
+         + (BasicW3D_IsRecolorEnabled() ? (2) : (0));
 }
 
 int BasicW3D_LightPassPSExpr()
 {
-    int idx = ((DepthWriteEnable && (BlendMode != 2)) ? (1) : (0)) + ((AlphaTestEnable) ? (2) : (0));
-#if defined(BASICW3D_SUPPORT_RECOLOR)
-    idx += (HasRecolorColors) ? (4) : (0);
-#endif
-    return idx;
+    return (BasicW3D_IsInGBuffer() ? (1) : (0))
+         + (BasicW3D_IsRecolorEnabled() ? (2) : (0));
 }
 
 int BasicW3D_ShadowPSExpr()
 {
-    int idx = (AlphaTestEnable || (BlendMode == 1)) ? (1) : (0);
-#if defined(BASICW3D_SUPPORT_RECOLOR)
-    idx += (HasRecolorColors) ? (2) : (0);
-#endif
-    return idx;
+    return BasicW3D_IsRecolorEnabled() ? (1) : (0);
 }
 
-VertexShader VS_BasicDefault_Arr[3] = {
+int BasicW3D_LP_ZFuncExpr()
+{
+    static const int LP_ZFUNC[8] = { 3, 4, 4, 4,  3, 3, 4, 4 };     // 3=EQUAL, 4=LESSEQUAL
+    return LP_ZFUNC[BasicW3D_StateIndex()];
+}
+
+int BasicW3D_LP_SrcBlendExpr()
+{
+    static const int LP_SRCBLEND[8] = { 2, 5, 2, 2,  2, 2, 2, 2 };  // 2=ONE, 5=SRCALPHA
+    return LP_SRCBLEND[BasicW3D_StateIndex()];
+}
+
+int BasicW3D_LP_DestBlendExpr()
+{
+    static const int LP_DESTBLEND[8] = { 2, 6, 2, 2,  2, 2, 2, 2 }; // 2=ONE, 6=INVSRCALPHA
+    return LP_DESTBLEND[BasicW3D_StateIndex()];
+}
+
+// ============================================================================
+// Shader Arrays
+// ============================================================================
+
+VertexShader VS_BasicDefault_Arr[4] = {
+    compile vs_3_0 VS_BasicSkipForward(),
     compile vs_3_0 VS_BasicDefault(0),
     compile vs_3_0 VS_BasicDefault(1),
     compile vs_3_0 VS_BasicDefault(2)
@@ -512,11 +568,14 @@ VertexShader VS_BasicGBuffer_Arr[4] = {
     compile vs_3_0 VS_BasicGBuffer(2)
 };
 
-VertexShader VS_BasicLightPass_Arr[4] = {
-    compile vs_3_0 VS_BasicSkipLightPass(),
-    compile vs_3_0 VS_BasicLightPass(0),
-    compile vs_3_0 VS_BasicLightPass(1),
-    compile vs_3_0 VS_BasicLightPass(2)
+VertexShader VS_BasicLightPass_Arr[7] = {
+    compile vs_3_0 VS_BasicSkipForward(),
+    compile vs_3_0 VS_BasicLightPassEmissive(0),
+    compile vs_3_0 VS_BasicLightPassEmissive(1),
+    compile vs_3_0 VS_BasicLightPassEmissive(2),
+    compile vs_3_0 VS_BasicDefault(0),
+    compile vs_3_0 VS_BasicDefault(1),
+    compile vs_3_0 VS_BasicDefault(2)
 };
 
 VertexShader VS_BasicShadow_Arr[4] = {
@@ -526,81 +585,46 @@ VertexShader VS_BasicShadow_Arr[4] = {
     compile vs_2_0 VS_BasicShadow(2)
 };
 
-#if defined(BASICW3D_SUPPORT_RECOLOR)
-PixelShader PS_BasicDefault_Arr[4] = {
-    compile ps_3_0 PS_BasicDefault(false, false),
-    compile ps_3_0 PS_BasicDefault(true,  false),
-    compile ps_3_0 PS_BasicDefault(false, true),
-    compile ps_3_0 PS_BasicDefault(true,  true)
-};
-PixelShader PS_BasicGBuffer_Arr[8] = {
-    compile ps_3_0 PS_BasicGBuffer(false, false, false),
-    compile ps_3_0 PS_BasicGBuffer(true,  false, false),
-    compile ps_3_0 PS_BasicGBuffer(false, true,  false),
-    compile ps_3_0 PS_BasicGBuffer(true,  true,  false),
-    compile ps_3_0 PS_BasicGBuffer(false, false, true),
-    compile ps_3_0 PS_BasicGBuffer(true,  false, true),
-    compile ps_3_0 PS_BasicGBuffer(false, true,  true),
-    compile ps_3_0 PS_BasicGBuffer(true,  true,  true)
-};
-PixelShader PS_BasicLightPass_Arr[8] = {
-    compile ps_3_0 PS_BasicLightPass(false, false, false),
-    compile ps_3_0 PS_BasicLightPass(true,  false, false),
-    compile ps_3_0 PS_BasicLightPass(false, true,  false),
-    compile ps_3_0 PS_BasicLightPass(true,  true,  false),
-    compile ps_3_0 PS_BasicLightPass(false, false, true),
-    compile ps_3_0 PS_BasicLightPass(true,  false, true),
-    compile ps_3_0 PS_BasicLightPass(false, true,  true),
-    compile ps_3_0 PS_BasicLightPass(true,  true,  true)
-};
-PixelShader PS_BasicShadow_Arr[4] = {
-    compile ps_2_0 PS_BasicShadow(false, false),
-    compile ps_2_0 PS_BasicShadow(true,  false),
-    compile ps_2_0 PS_BasicShadow(false, true),
-    compile ps_2_0 PS_BasicShadow(true,  true)
-};
-#else
 PixelShader PS_BasicDefault_Arr[2] = {
-    compile ps_3_0 PS_BasicDefault(false, false),
-    compile ps_3_0 PS_BasicDefault(true,  false)
+    compile ps_3_0 PS_BasicDefault(false),
+    compile ps_3_0 PS_BasicDefault(true)
 };
+
 PixelShader PS_BasicGBuffer_Arr[4] = {
-    compile ps_3_0 PS_BasicGBuffer(false, false, false),
-    compile ps_3_0 PS_BasicGBuffer(true,  false, false),
-    compile ps_3_0 PS_BasicGBuffer(false, true,  false),
-    compile ps_3_0 PS_BasicGBuffer(true,  true,  false)
+    compile ps_3_0 PS_BasicGBuffer(false, false),
+    compile ps_3_0 PS_BasicGBuffer(true,  false),
+    compile ps_3_0 PS_BasicGBuffer(false, true),
+    compile ps_3_0 PS_BasicGBuffer(true,  true)
 };
+
 PixelShader PS_BasicLightPass_Arr[4] = {
-    compile ps_3_0 PS_BasicLightPass(false, false, false),
-    compile ps_3_0 PS_BasicLightPass(true,  false, false),
-    compile ps_3_0 PS_BasicLightPass(false, true,  false),
-    compile ps_3_0 PS_BasicLightPass(true,  true,  false)
+    compile ps_3_0 PS_BasicDefault(false),
+    compile ps_3_0 PS_BasicLightPassEmissive(false),
+    compile ps_3_0 PS_BasicDefault(true),
+    compile ps_3_0 PS_BasicLightPassEmissive(true)
 };
+
 PixelShader PS_BasicShadow_Arr[2] = {
-    compile ps_2_0 PS_BasicShadow(false, false),
-    compile ps_2_0 PS_BasicShadow(true,  false)
+    compile ps_2_0 PS_BasicShadow(false),
+    compile ps_2_0 PS_BasicShadow(true)
 };
-#endif
 
 // ============================================================================
-// Techniques (strictly vs_3_0 / ps_3_0; Shadow/Depth vs_2_0 / ps_2_0)
+// Techniques (Default MUST be Index 0; strict semantic names for SCRAPE)
 // ============================================================================
 
 technique Default
 {
     pass P0
+    <
+        string ExpressionEvaluator = "BasicW3D";
+    >
     {
         VertexShader     = VS_BasicDefault_Arr[ BasicW3D_DefaultVSExpr() ];
         PixelShader      = PS_BasicDefault_Arr[ BasicW3D_DefaultPSExpr() ];
         ZEnable          = true;
         ZFunc            = 4;
-        ZWriteEnable     = (DepthWriteEnable);
-        CullMode         = (CullingEnable ? 2 : 1);
         AlphaTestEnable  = false;
-        // OpacityOverride is in the engine's D3DXCreateEffectEx skip list: it must never appear in pass state expressions or preshaders (fails to load with D3DERR_INVALIDCALL).
-        AlphaBlendEnable = (BlendMode != 0);
-        SrcBlend         = (BlendMode == 2 ? 2 : 5);
-        DestBlend        = (BlendMode == 2 ? 2 : 6);
         ColorWriteEnable = 15;
         StencilEnable    = false;
     }
@@ -620,6 +644,7 @@ technique GBuffer
         AlphaTestEnable  = false;
         AlphaBlendEnable = false;
         ColorWriteEnable = 15;
+        ColorWriteEnable1 = 15;
         // StencilEnable intentionally omitted: C++ renderUnits/renderStructures writes bits 0..1, 3..6, 7 and resets StencilEnable=0
     }
 }
@@ -632,14 +657,33 @@ technique LightPass
         PixelShader      = PS_BasicLightPass_Arr[ BasicW3D_LightPassPSExpr() ];
         ZEnable          = true;
         ZWriteEnable     = false;
-        ZFunc            = 4;
+        ZFunc            = (BasicW3D_LP_ZFuncExpr());
         CullMode         = (CullingEnable ? 2 : 1);
         AlphaTestEnable  = false;
         AlphaBlendEnable = true;
-        SrcBlend         = 2;                                        // D3DBLEND_ONE
-        DestBlend        = 2;                                        // D3DBLEND_ONE
+        SrcBlend         = (BasicW3D_LP_SrcBlendExpr());
+        DestBlend        = (BasicW3D_LP_DestBlendExpr());
         ColorWriteEnable = 15;
         StencilEnable    = false;                                    // Never write Stencil bit 2; opaque receives TerrainPointLightMRT
+    }
+}
+
+technique PropEmissive
+{
+    pass P0
+    {
+        VertexShader     = VS_BasicLightPass_Arr[ BasicW3D_LightPassVSExpr() ];
+        PixelShader      = PS_BasicLightPass_Arr[ BasicW3D_LightPassPSExpr() ];
+        ZEnable          = true;
+        ZWriteEnable     = false;
+        ZFunc            = (BasicW3D_LP_ZFuncExpr());
+        CullMode         = (CullingEnable ? 2 : 1);
+        AlphaTestEnable  = false;
+        AlphaBlendEnable = true;
+        SrcBlend         = (BasicW3D_LP_SrcBlendExpr());
+        DestBlend        = (BasicW3D_LP_DestBlendExpr());
+        ColorWriteEnable = 15;
+        StencilEnable    = false;
     }
 }
 
