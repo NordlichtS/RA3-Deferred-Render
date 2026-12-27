@@ -69,7 +69,9 @@ desktop.ini
 
 # 3. Root whitelist
 !.gitignore
+!LICENSE
 !README.md
+!README.zh-CN.md
 !ingame.scrapeo
 !compile_and_pack_big.py
 !HLSL/

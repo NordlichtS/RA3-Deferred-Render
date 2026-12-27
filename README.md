@@ -1,61 +1,58 @@
 # RA3-Deferred-Render
 
-将《命令与征服：红色警戒 3》（**Red Alert 3 v1.12，Windows PC 版**）的 Opaque Geometry 渲染从原版 **Forward Shading** 改造为 **Deferred Shading**。
+[中文说明（占位）](README.zh-CN.md)
 
-在不修改闭源游戏引擎可执行文件（`ra3_1.12.game`）的前提下，纯粹通过 **SCRAPE Pipeline Script（`ingame.scrapeo`）** 与 **Direct3D 9 HLSL Effect（`fx_2_0` / `vs_3_0` / `ps_3_0`）** 实现 4×32bpp `MRT G-Buffer`、全屏延迟着色与局部光照叠加，覆盖 **45 个 `.FX` Shader 与 7 个公共 `.FXH`/`.fxh` 头文件**，同时保持原版 `Water`、`Decal`、Translucent、`Particle`、`PostFX` 与 `HUD` 的正确渲染层级。
+This project upgrades opaque geometry rendering in Command & Conquer: Red Alert 3 (version 1.12, Windows PC) from forward shading to deferred shading. It does not modify the closed-source game executable. Instead, it relies entirely on SCRAPE pipeline scripts and Direct3D 9 HLSL shaders to run a four-target G-Buffer, fullscreen deferred lighting, and local light accumulation while preserving vanilla water, decal, translucent, particle, post-processing, and HUD rendering order.
 
-> 本项目基于 EA 公开的 RA3 / C&C4 Shader 与 SCRAPE 源码，仅用于非商业、学术研究与社区 Mod 技术探索。
+## Improvements Over Vanilla Red Alert 3
 
----
+- Deferred rendering pipeline with no game executable changes. Hardware MSAA is forced off at frame entry, and opaque geometry writes into a four-target 32-bit-per-channel G-Buffer. A fullscreen pass linearizes hardware depth each frame into the engine depth texture, replacing the expensive vanilla geometry redraw pass.
+- Modular shader structure. The project includes 45 active FX shaders and 7 shared header files organized by material family, all targeting high-quality Shader Model 3.0. A standalone four-quadrant debug view shader is included for inspecting base color, world normal, material channels, and linear depth.
+- Physically inspired sun and sky lighting. The main deferred lighting pass uses hardware early depth rejection, explicit sun specular highlights with grazing fade, procedural sky and dynamic cloud reflections (with optional custom cubemap support), filtered shadows with separate ground and object bias, and centralized shroud fog sampling.
+- Community PBR material support. A dedicated PBR object shader is added for custom assets using standard base color, roughness, metalness, faction recolor mask, linear emissive mask, and ordered dither transparency.
+- Local lighting and terrain fixes. Objects, buildings, infantry, and terrain accumulate local point lights cleanly using hardware stencil bit 2 to prevent double lighting. The vanilla terrain tangent basis flip and slope self-shadowing issues are fixed, and terrain water reflections now run as a two-pass depth-prefilled reflection.
+- Rebuilt special material shells. Frozen, Chrono Rift, Iron Curtain, Tesla, holographic, and formation preview effects are updated to fit cleanly into the new lighting pipeline.
+- Procedural sky, water, and underwater rendering. A procedural sky dome with a dynamic cloud layer feeds both the main view and water reflections. Ocean water uses zero-refraction additive blending with reprojected reflections, separate water and sun Fresnel terms, dual-layer sun highlights, and soft shadows. Underwater fog and caustics run in two passes with water-plane early depth rejection.
+- Updated post-processing. The old six-texture bloom is replaced with a two-layer half-float temporal Kawase bloom with a soft-knee threshold and bright highlight boost. Screen distortion adds a small deadzone clamp to remove the subtle full-screen bilinear shift found in vanilla. Final compositing unifies bloom addition, rational tone mapping, and 3D lookup table color grading.
+- Automated build and validation workflow. The build script (`compile_and_pack_big.py`) compiles all shaders with `fxc.exe` (with optional global `#define` macros), validates runtime loading with `d3dx9_35.dll` using the exact skip-constants list from Red Alert 3 version 1.12, runs optional static SCRAPE syntax and line-length checks when Node.js is installed, and packs a BIG4 archive for testing.
 
-## 相比原版 RA3 的主要改进
+## Getting Started
 
-- **4×32bpp MRT Deferred Pipeline（零 `ra3_1.12.game` 修改）**
-  - 入口强制关闭硬件 `MSAA` 并接管 4-MRT `G-Buffer`（`RT0..1` `A8R8G8B8`、`RT2` `G16R16`、`RT3` `R32F` NDC `z/w`），全屏 `LinearizeDepth` Pass 每帧线性化写入 `WW3D.DepthTexture`，取代原版昂贵的几何重绘 `updateDepthMap`。
-  - 按材质家族模块化拆分 7 个 `.FXH`/`.fxh` 头文件（`COMMON.FXH`、`DeferredUtil.fxh`、`DeferredBasicW3D.fxh`、`DeferredTree.fxh`、`DeferredObjectBuilding.fxh`、`DeferredFrozen.fxh`、`ForwardSpecialShell.fxh`），统一高画质 `vs_3_0` / `ps_3_0` 编译管线。
-  - 提供独立四象限调试检视器 `DeferredDebug.FX`（`BaseColor` / `WorldNormal` / `PBR Material` / 线性深度）。
-- **PBR / IBL 延迟光照与独立社区 PBR 材质通道**
-  - `DeferredSunAmbient.FX` 结合 Hardware Early-Z（`Z = 1.0`, `GREATER`）实现全屏太阳高光（显式 `N·H` + grazing fade）、程序化天空/动态云 IBL 反射（可选 `ENV_CUSTOM` 自定义 CubeMap）、`TrilinearShadowPCF` 阴影采样（地面与物体独立偏移）以及全局唯一 `Shroud` 迷雾采样。
-  - 新增 `ObjectsPBR.FX`（`MatID = 6`），为社区定制资产提供标准 PBR 贴图工作流（`BaseColor` / `Roughness` / `Metalness` / 阵营色遮罩 / 线性自发光 / `4×4` Ordered Bayer Dither 透明过渡）。
-- **局部光源与 `Terrain` / 特殊材质修复**
-  - `DeferredObjectLightPass` + `DeferredPropEmissivePass` 结合硬件 `Stencil bit 2` 与 `TerrainPointLightMRT` 实现物体/建筑/步兵与地形局域点光无冲突叠加。
-  - 修复原版 `Terrain.FX` 切线基翻转与斜坡自阴影问题，实现双 Pass 水面地形反射（`TerrainTileRefl`），并重构冰冻（`Frozen`）、超时空裂隙（`ChronoRift`）、铁幕（`IronCurtain`）、磁暴（`Tesla`）、全息/阵型预览等特殊材质壳。
-- **程序化天空盒、水体与水下效果重构**
-  - `Skybox.FX` 提供双层程序化天空渐变与 `z = 1024` 3D 动态云层（同步支持 `WaterReflection` 倒影）。
-  - `Ocean.FX` / `OceanNoVertexTexture.FX` 采用零折射 `ONE/ONE` 加法水体、`Vfar→Rfar→Rdown` 反射重投影、独立水面与太阳菲涅尔、双层太阳高光与 `PCF 2×2` 阴影。
-  - `DeferredUnderwater.FX` 采用双 Pass 线性 `DepthLUT` 衰减与水下焦散（`4-corner` 水面投影 Hardware Early-Z 消除 `1/w` UV 畸变）。
-- **后处理画质与稳定性升级**
-  - `PostFX_Bloom.FX` 以双层 `256×256 + 64×64` FP16 时序 `Kawase` Bloom（`3×3` 双线性降采样 + `[0.5, 2.0]` `C1` Bezier Soft-Knee + 超亮通道增益）取代原版 6 纹理/11 Pass Bloom。
-  - `PostFX_Distortion.FX` 引入 `1/128` 死区裁切，消除原版 `UNORM8` 中性值量化导致的整屏 `~0.5–1.2 px` 双线性偏移。
-  - `PostFX_LookupTable.FX` 统一双层 Bloom 合成、参数化有理色调映射与 `3D LUT` 调色链路（`Linear HDR -> Bloom -> ToneMap -> 3D LUT`）。
-- **自动化编译与 D3DX9 运行时校验**
-  - 提供交互式 / CLI 构建脚本 `compile_and_pack_big.py`，集成 SCRAPE 行长/语法静态检查（`tools/check_scrape.js`）、`fxc.exe` 编译、模拟 `ra3_1.12.game` `pSkipConstants` 的 `d3dx9_35.dll` 加载校验（`tools/validate_fxo_d3dx.py`）与 `BIG4` 打包部署。
+If you just want to try the mod, pre-compiled packages are already available on the Releases page. Download the latest package from Releases and place it in your Red Alert 3 Mods folder.
 
----
+If you want to build from source yourself, **you can directly double-click `compile_and_pack_big.py` at the root of this repository** to open an interactive console window (no `.bat` wrapper needed). All confirmation prompts use `1` to execute and `0` to skip (or press `Enter` for the default):
 
-## 目录结构（仅包含复现构建所需最小集）
+1. **Pre-flight scan & compile (`1` / `0`)**: Auto-discovers all `.fx` / `.FX` files in `HLSL/` (no hardcoded shader list) and `ingame.scrapeo`. You can choose `0` to skip compilation and directly pack existing `.fxo` files in `COMPILED/`. If compiling (`1`):
+   - Optionally cleans existing `.fxo`/`.scrapeo` files in `COMPILED/` first (`1` / `0`).
+   - Prompts for optional space-separated extra preprocessor macros to `#define` across all shaders (e.g. `ENV_CUSTOM`; press `Enter` for none, without `/D` or `-D` prefixes; `_WW3D_` is permanently defined in `HLSL/COMMON.FXH`).
+   - Compiles discovered shaders into `COMPILED/` via `tools/fxc.exe` (skipping any `.fx` file that fails to compile and reporting it in the summary) and runs `tools/validate_fxo_d3dx.py` (`d3dx9_35.dll` runtime check).
+2. **BIG4 packing (`1` / `0`)**: Lists every `.fxo` and `.scrapeo` file in `COMPILED/` and asks whether to pack them into `COMPILED/mrttestmod_1.0.big`.
+3. **Local installation (`1` / `0`)**: Asks whether to copy the generated `.big` file to `Documents\Red Alert 3\Mods\mrttestmod` (does not create or modify any `.skudef` file).
 
-| 路径 | 说明 |
-|---|---|
-| `ingame.scrapeo` | 延迟渲染帧管线 SCRAPE 控制器（每行 `< 256` 字节） |
-| `HLSL/` | 45 个活跃 `.FX` Shader 与 7 个公共 `.FXH`/`.fxh` 头文件 |
-| `compile_and_pack_big.py` | 编译、校验、`BIG4` 打包与本地部署脚本 |
-| `tools/fxc.exe` | HLSL Effect 编译器（`fx_2_0` / `vs_3_0` / `ps_3_0`） |
-| `tools/check_scrape.js` | SCRAPE 语法与 `< 256` 字节行长校验脚本 |
-| `tools/validate_fxo_d3dx.py` | `d3dx9_35.dll` 运行时加载与 `pSkipConstants` 校验脚本 |
+For automated or non-interactive CLI usage, run `python compile_and_pack_big.py` with flags such as `--compile-only`, `--skip-compile`, `--clean`, `-D <MACRO>`, `-y`, and `--no-pause`.
 
----
+Build requirements include Windows, Python 3.10 or newer, and `d3dx9_35.dll` from the DirectX End-User Runtime for runtime effect validation. **Node.js is not required** unless you modify `.scrapeo` files and want to run `tools/check_scrape.js` (if `node` is not installed, `compile_and_pack_big.py` automatically skips the SCRAPE check and proceeds). The default mod name and version can be adjusted at the top of `compile_and_pack_big.py` (keep mod names to 15 ASCII characters or fewer due to an engine limit).
 
-## 快速构建与校验
+## Repository Contents
 
-环境要求：Windows、Python 3.10+、Node.js（用于 `check_scrape.js`）、系统 `d3dx9_35.dll`（DirectX End-User Runtime，用于运行时加载校验）。
+- ingame.scrapeo controls the per-frame deferred rendering pipeline.
+- HLSL holds the 45 active FX shaders and 7 shared header files.
+- compile_and_pack_big.py handles batch compilation, validation, BIG4 packing, and optional local installation.
+- tools contains fxc.exe, check_scrape.js for SCRAPE validation, and validate_fxo_d3dx.py for D3DX9 runtime load checks.
 
-```powershell
-# 仅执行 SCRAPE 校验、45 个 .FX 编译与 D3DX9 加载校验（不打包不部署）
-python compile_and_pack_big.py --compile-only -y --no-pause
+## Known Issues
 
-# 交互式编译、打包 BIG4（输出至 COMPILED/）并可选安装至 RA3 Mods 目录
-python compile_and_pack_big.py
-```
+- Hardware MSAA must remain disabled. Turning on anti-aliasing conflicts with the deferred G-Buffer pipeline.
+- Only high-quality Shader Model 3.0 techniques are currently implemented. Medium and low LOD techniques are omitted for now.
+- Particles and lasers still use the vanilla forward shaders and have not yet been migrated to match the new linear HDR brightness scale.
+- Severe vertex displacement distortion can occur on ocean waves when the camera moves very close to the water surface.
+- Lighting, roughness, shadow bias, bloom, and tone mapping parameters are still undergoing live visual tuning in game.
+- Shadow map rendering currently tests the L16 format, which may require falling back to R16F or R32F on drivers or hardware that do not support L16 as a render target.
+- The ambient occlusion channel in the community PBR object shader is reserved and currently unused.
+- Only vanilla Red Alert 3 version 1.12 is targeted. Shaders exclusive to the Uprising expansion are not included.
 
-> 说明：打包后的默认 Mod 名与目标目录定义在 `compile_and_pack_big.py` 顶部的 `MOD_NAME` / `MOD_VERSION`（RA3 v1.12 硬限制 Mod 名 `<= 15` 个 ASCII 字符，部署过程不会创建或修改 `.skudef`）。
+## License and Attribution
+
+Please read the LICENSE file before using this repository. Individual human developers are permitted to download the repository, compile and run it personally, and fork or submit Pull Requests on GitHub. Commercial use, redistribution outside GitHub forks, automated crawling or scraping, AI model training, and using automated coding agents to copy or rewrite this code are strictly prohibited without prior written permission.
+
+This project references publicly available Red Alert 3 and Command & Conquer 4 shader and SCRAPE materials owned by Electronic Arts Inc., strictly for non-commercial research and community modding. The bundled fxc.exe compiler is a Microsoft DirectX SDK tool subject to Microsoft's applicable terms.

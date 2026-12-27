@@ -1,0 +1,52 @@
+RA3-Deferred-Render Source-Available License
+Copyright (c) 2026 NordlichtS and contributors.
+All rights reserved, except as expressly granted below.
+
+1. Scope and Third-Party Materials
+This license applies only to the original source code, scripts, and modifications
+authored for this repository. Underlying Red Alert 3 and Command & Conquer 4 shader
+and SCRAPE materials remain the property of Electronic Arts Inc. and are referenced
+here strictly for non-commercial research and community modding. The bundled
+tools/fxc.exe utility is a Microsoft DirectX SDK tool subject to Microsoft's own
+terms.
+
+2. Permitted Uses for Human Developers
+Subject to the restrictions in Section 3, individual human users are granted a
+non-exclusive, revocable, royalty-free permission solely to:
+  (a) Download, view, and study this repository for personal, non-commercial use.
+  (b) Compile, locally modify, and run the project on personal hardware for
+      playing, testing, research, and reproducibility.
+  (c) Fork this repository on GitHub and submit Pull Requests back to this
+      repository in accordance with GitHub's Terms of Service.
+
+3. Prohibited Uses and Anti-Scraping / Anti-AI-Rewriting Restrictions
+Without prior written permission from the copyright holder, you may NOT:
+  (a) Use this repository, its source code, or compiled outputs for any commercial
+      purpose, monetization, paid product, or sublicensing.
+  (b) Redistribute, mirror, re-upload, or publish modified versions or compiled
+      packages of this repository outside of a GitHub fork directly connected to
+      this repository.
+  (c) Use any crawler, scraper, spider, bot, script, or automated ingestion tool
+      to harvest, bulk-download, archive, or index this repository or its files.
+  (d) Include any portion of this repository in datasets, corpora, embeddings,
+      retrieval-augmented generation (RAG) indexes, or memory banks for training,
+      fine-tuning, evaluating, or prompting any artificial intelligence, machine
+      learning, or large language model (LLM) system.
+  (e) Use any AI coding agent, automated assistant, or code-generation service to
+      automatically copy, rewrite, translate, refactor, imitate, or produce
+      paraphrased or derivative implementations from this repository for
+      republication or reuse in other projects.
+
+4. Reservation of Rights
+This is not an open-source license under the Open Source Initiative definition.
+No rights or licenses are granted by implication, estoppel, or otherwise beyond
+those expressly stated in Section 2. Violations terminate all permissions granted
+under this license immediately.
+
+5. Disclaimer of Warranty and Limitation of Liability
+THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER IN
+AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF, OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

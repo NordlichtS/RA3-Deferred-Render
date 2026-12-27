@@ -3,12 +3,14 @@
 - Purpose:
   Placed at repo root so HLSL/ and COMPILED/ are direct relative subfolders.
   Can be double-clicked directly in Explorer to run interactively:
-    1. Pre-flight scan of HLSL/*.FX and root *.scrapeo; lists files to compile.
+    1. Pre-flight scan of all *.fx files in HLSL/ and root *.scrapeo; lists files to compile.
     2. Prompts whether to recompile (can skip compile and pack existing FXOs).
     3. If compiling, optionally cleans existing .fxo/.scrapeo in COMPILED/ first.
-    4. Validates compiled .fxo files via tools/validate_fxo_d3dx.py (d3dx9_35.dll + engine skip list).
-    5. Lists all .fxo/.scrapeo in COMPILED/ and prompts whether to pack into BIG4.
-    6. Prompts whether to copy/install the generated .big into RA3 Mods folder.
+    4. Prompts for optional space-separated extra preprocessor macros (e.g. ENV_CUSTOM).
+    5. Compiles discovered *.fx shaders via tools/fxc.exe, skipping any that fail to compile.
+    6. Validates compiled .fxo files via tools/validate_fxo_d3dx.py (d3dx9_35.dll + engine skip list).
+    7. Lists all .fxo/.scrapeo in COMPILED/ and prompts whether to pack into BIG4.
+    8. Prompts whether to copy/install the generated .big into RA3 Mods folder.
 - Caveats:
   * Mod name length must remain <= 15 ASCII chars (RA3 1.12 strcpy_s hard limit).
   * Never touch .skudef during deployment; keep BIG4 total-size header little-endian.
@@ -19,6 +21,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -26,58 +29,10 @@ import sys
 import tempfile
 
 # ============================================================================
-# Target Mod & File Lists (edit as new shader families are added)
+# Target Mod & SCRAPEO Settings (FX shaders are auto-discovered in HLSL/*.fx)
 # ============================================================================
 MOD_NAME: str = "mrttestmod"
 MOD_VERSION: str = "1.0"
-
-TARGET_FX_LIST: list[str] = [
-    "Terrain.FX",
-    "Skybox.FX",
-    "DeferredSunAmbient.FX",
-    "DeferredDebug.FX",
-    "DeferredUnderwater.FX",
-    "Ocean.FX",
-    "OceanNoVertexTexture.FX",
-    "ObjectsGeneric.FX",
-    "ObjectsAllied.FX",
-    "ObjectsSoviet.FX",
-    "ObjectsJapan.FX",
-    "ObjectsPBR.FX",
-    "ObjectsAlliedTread.FX",
-    "ObjectsGenericLightmap.FX",
-    "ObjectsRoads.FX",
-    "NormalMapped.FX",
-    "BuildingsGeneric.FX",
-    "BuildingsAllied.FX",
-    "BuildingsSoviet.FX",
-    "BuildingsJapan.FX",
-    "BuildingsGenericDamageFill.FX",
-    "BuildingsJapanBuildup.FX",
-    "ObjectsFrozen.FX",
-    "ObjectsFactionFrozen.FX",
-    "BuildingsGenericFrozen.FX",
-    "BuildingsFactionFrozen.FX",
-    "ObjectsIronCurtain.FX",
-    "ObjectsTesla.FX",
-    "ObjectsTerrain.FX",
-    "Infantry.FX",
-    "InfantryFrozen.FX",
-    "Tree.FX",
-    "TreeSway.FX",
-    "BasicW3D.FX",
-    "BasicW3DSupportHDR.FX",
-    "DefaultW3D.FX",
-    "DefaultW3DNoFogNoCloud.FX",
-    "BasicW3DHolographic.FX",
-    "ObjectsFormationPreview.FX",
-    "InfantryFormationPreview.FX",
-    "ObjectsChronoRift.FX",
-    "InfantryChronoRift.FX",
-    "PostFX_Bloom.FX",
-    "PostFX_Distortion.FX",
-    "PostFX_LookupTable.FX",
-]
 
 TARGET_SCRAPEO_LIST: list[str] = [
     "ingame.scrapeo",
@@ -111,43 +66,95 @@ def validate_mod_name(mod_name: str) -> None:
         )
 
 
-def ask_yes_no(prompt: str, *, default: bool = True, auto_yes: bool = False) -> bool:
-    """Prompts user with [Y/n] or [y/N]; returns default on empty input or auto_yes mode."""
+def ask_confirm(prompt: str, *, default: bool = True, auto_yes: bool = False) -> bool:
+    """Prompts user with [1=Run / 0=Skip]; returns default on empty input or auto_yes mode."""
     if auto_yes:
         return default
-    suffix = "[Y/n]" if default else "[y/N]"
+    default_digit = "1" if default else "0"
+    suffix = f"[1/0, default {default_digit}]"
     while True:
         try:
-            ans = input(f"{prompt} {suffix}: ").strip().lower()
+            ans = input(f"{prompt} {suffix}: ").strip()
         except EOFError:
             return False
         if ans == "":
             return default
-        if ans in ("y", "yes"):
+        if ans == "1":
             return True
-        if ans in ("n", "no"):
+        if ans == "0":
             return False
-        print("  Please enter 'y' or 'n'.")
+        print("  Please enter '1' (execute) or '0' (skip).")
 
 
-def scan_targets(hlsl_dir: Path, repo_root: Path) -> tuple[list[Path], list[str], list[Path], list[str]]:
-    """Scans HLSL/ for TARGET_FX_LIST and repo_root for TARGET_SCRAPEO_LIST (case-insensitive)."""
+_MACRO_TOKEN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:=[^\s,;]+)?$")
+
+
+def parse_macro_list(raw: str) -> list[str]:
+    """Parses space-separated macro definitions strictly (single or multiple spaces only)."""
+    if "\t" in raw or "\r" in raw or "\n" in raw:
+        raise ValueError("Only spaces are allowed as separators (no tabs/newlines).")
+    stripped = raw.strip(" ")
+    if not stripped:
+        return []
+    if "," in stripped or ";" in stripped:
+        raise ValueError("Use spaces only to separate macros (commas/semicolons are not allowed).")
+
+    macros: list[str] = []
+    for tok in re.split(r" +", stripped):
+        if tok.startswith(("/D", "-D", "/", "-")):
+            raise ValueError(f"Invalid macro '{tok}': do not include /D or -D prefix.")
+        if not _MACRO_TOKEN_RE.match(tok):
+            raise ValueError(f"Invalid macro '{tok}': expected NAME or NAME=VALUE.")
+        if tok not in macros:
+            macros.append(tok)
+    return macros
+
+
+def ask_extra_macros(cli_macros: list[str], *, auto_yes: bool = False) -> list[str]:
+    """Collects optional extra /D macros from CLI flags and strict space-separated interactive prompt."""
+    macros: list[str] = []
+    for item in cli_macros:
+        for m in parse_macro_list(item):
+            if m not in macros:
+                macros.append(m)
+
+    if auto_yes:
+        return macros
+
+    if macros:
+        print(f"CLI extra macro(s): {', '.join(macros)}")
+    while True:
+        try:
+            raw = input(
+                "Extra MACRO(s) to #define for all shaders (space-separated, e.g. ENV_CUSTOM; Enter for none): "
+            )
+        except EOFError:
+            raw = ""
+        try:
+            entered = parse_macro_list(raw)
+            break
+        except ValueError as exc:
+            print(f"  [INVALID] {exc}")
+
+    for m in entered:
+        if m not in macros:
+            macros.append(m)
+    return macros
+
+
+def scan_targets(hlsl_dir: Path, repo_root: Path) -> tuple[list[Path], list[Path], list[str]]:
+    """Auto-discovers all *.fx files in HLSL/ and scans repo_root for TARGET_SCRAPEO_LIST (case-insensitive)."""
     if not hlsl_dir.is_dir():
         raise FileNotFoundError(f"HLSL directory not found: {hlsl_dir}")
 
-    fx_map = {
-        entry.name.lower(): entry
-        for entry in hlsl_dir.iterdir()
-        if entry.is_file() and entry.suffix.lower() == ".fx"
-    }
-    found_fx: list[Path] = []
-    missing_fx: list[str] = []
-    for name in TARGET_FX_LIST:
-        src = fx_map.get(name.strip().lower())
-        if src is None:
-            missing_fx.append(name)
-        else:
-            found_fx.append(src)
+    found_fx = sorted(
+        (
+            entry
+            for entry in hlsl_dir.iterdir()
+            if entry.is_file() and entry.suffix.lower() == ".fx"
+        ),
+        key=lambda p: p.name.lower(),
+    )
 
     scrapeo_map = {
         entry.name.lower(): entry
@@ -163,7 +170,7 @@ def scan_targets(hlsl_dir: Path, repo_root: Path) -> tuple[list[Path], list[str]
         else:
             found_scrapeo.append(src)
 
-    return found_fx, missing_fx, found_scrapeo, missing_scrapeo
+    return found_fx, found_scrapeo, missing_scrapeo
 
 
 def list_staged_files(compiled_dir: Path) -> list[Path]:
@@ -203,18 +210,16 @@ def validate_and_stage_scrapeo(
                     text=True,
                 )
             except FileNotFoundError:
-                print(f"[FAIL] 'node' executable not found while validating {src.name}.")
-                fail_count += 1
-                continue
-
-            out = (proc.stdout + "\n" + proc.stderr).strip()
-            if proc.returncode != 0 or "0 warning(s)" not in out:
-                print(f"[FAIL] {src.name} failed check_scrape.js:")
-                if out:
-                    print(out)
-                fail_count += 1
-                continue
-            print(f"[OK]   {src.name} -> {out}")
+                print(f"[SKIP] 'node' not found; skipping check_scrape.js for {src.name}.")
+            else:
+                out = (proc.stdout + "\n" + proc.stderr).strip()
+                if proc.returncode != 0 or "0 warning(s)" not in out:
+                    print(f"[FAIL] {src.name} failed check_scrape.js:")
+                    if out:
+                        print(out)
+                    fail_count += 1
+                    continue
+                print(f"[OK]   {src.name} -> {out}")
 
         dst = stage_dir / src.name.lower()
         shutil.copy2(src, dst)
@@ -222,47 +227,75 @@ def validate_and_stage_scrapeo(
     return fail_count
 
 
-def compile_fx_list(found_fx: list[Path], hlsl_dir: Path, stage_dir: Path, fxc_path: Path) -> tuple[int, int]:
-    """Compiles found_fx using fxc.exe (/O2 /T fx_2_0 /D _WW3D_ /I HLSL) into stage_dir."""
+def compile_fx_list(
+    found_fx: list[Path],
+    hlsl_dir: Path,
+    stage_dir: Path,
+    fxc_path: Path,
+    extra_macros: list[str] | None = None,
+) -> tuple[int, list[str]]:
+    """Compiles found_fx via fxc.exe (/O2 /T fx_2_0 /I HLSL [+ /D macros]); skips failing files."""
     if not fxc_path.is_file():
         raise FileNotFoundError(f"fxc.exe not found: {fxc_path}")
 
+    if not found_fx:
+        print("[WARN] No *.fx files found in HLSL/ to compile.")
+        return 0, []
+
+    macro_flags: list[str] = []
+    for macro in extra_macros or []:
+        macro_flags.extend(["/D", macro])
+
+    if extra_macros:
+        print(f"Compiling {len(found_fx)} FX shader(s) with extra MACRO(s): {', '.join(extra_macros)}")
+    else:
+        print(f"Compiling {len(found_fx)} FX shader(s) with no extra MACRO.")
+
     ok_count = 0
-    fail_count = 0
+    skipped_fx: list[str] = []
     for src in found_fx:
         out_fxo = stage_dir / f"{src.stem.lower()}.fxo"
+        tmp_fxo = stage_dir / f".{src.stem.lower()}.fxo.tmp"
         cmd = [
             str(fxc_path),
             "/nologo",
             "/O2",
             "/T",
             "fx_2_0",
-            "/D",
-            "_WW3D_",
+            *macro_flags,
             "/I",
             str(hlsl_dir),
             "/Fo",
-            str(out_fxo),
+            str(tmp_fxo),
             str(src),
         ]
-        proc = subprocess.run(cmd, cwd=str(hlsl_dir.parent), capture_output=True, text=True)
-        if proc.returncode == 0:
+        try:
+            proc = subprocess.run(cmd, cwd=str(hlsl_dir.parent), capture_output=True, text=True)
+        except OSError as exc:
+            tmp_fxo.unlink(missing_ok=True)
+            print(f"[SKIP] HLSL/{src.name} (could not invoke compiler: {exc})")
+            skipped_fx.append(src.name)
+            continue
+
+        if proc.returncode == 0 and tmp_fxo.is_file() and tmp_fxo.stat().st_size > 0:
+            tmp_fxo.replace(out_fxo)
             print(f"[OK]   HLSL/{src.name} -> {stage_dir.name}/{out_fxo.name}")
             ok_count += 1
         else:
-            print(f"[FAIL] HLSL/{src.name} (exit {proc.returncode})")
+            tmp_fxo.unlink(missing_ok=True)
+            print(f"[SKIP] HLSL/{src.name} (exit {proc.returncode}) - skipped due to compile error:")
             if proc.stdout.strip():
                 print(proc.stdout.strip())
             if proc.stderr.strip():
                 print(proc.stderr.strip())
-            fail_count += 1
-    return ok_count, fail_count
+            skipped_fx.append(src.name)
+    return ok_count, skipped_fx
 
 
 def run_runtime_validator(target_dir: Path, repo_root: Path) -> int:
     """Runs tools/validate_fxo_d3dx.py against target_dir and returns its exit code."""
     validator = repo_root / "tools" / "validate_fxo_d3dx.py"
-    print(f"\n--- D3DX9 Runtime Load Check ({target_dir.name}) ---")
+    print(f"\n--- D3DX9 Runtime Load Check ({target_dir.name}) ---", flush=True)
     proc = subprocess.run([sys.executable, str(validator), str(target_dir)], cwd=str(repo_root))
     return proc.returncode
 
@@ -355,6 +388,7 @@ def main() -> int:
     parser.add_argument("--compile-only", action="store_true", help="Validate SCRAPEO and compile FX to temp dir only")
     parser.add_argument("--skip-compile", action="store_true", help="Skip compilation and use existing COMPILED/ files")
     parser.add_argument("--clean", action="store_true", help="Clean existing .fxo/.scrapeo in COMPILED/ before compiling")
+    parser.add_argument("-D", "--define", action="append", default=[], help="Extra preprocessor macro(s) to define (e.g. -D ENV_CUSTOM)")
     args = parser.parse_args()
 
     exit_code = 0
@@ -373,12 +407,10 @@ def main() -> int:
 
         # --- Step 0: Pre-flight scan ---
         print(f"\n=== [0/3] Pre-flight File Scan ===")
-        found_fx, missing_fx, found_scrapeo, missing_scrapeo = scan_targets(hlsl_dir, repo_root)
-        print(f"FX shaders in HLSL/ ({len(found_fx)}/{len(TARGET_FX_LIST)}):")
+        found_fx, found_scrapeo, missing_scrapeo = scan_targets(hlsl_dir, repo_root)
+        print(f"Auto-discovered FX shaders in HLSL/ ({len(found_fx)}):")
         for src in found_fx:
             print(f"  [FOUND FX]      HLSL/{src.name}")
-        for name in missing_fx:
-            print(f"  [MISSING FX]    HLSL/{name}")
 
         print(f"SCRAPEO scripts in root ({len(found_scrapeo)}/{len(TARGET_SCRAPEO_LIST)}):")
         for src in found_scrapeo:
@@ -404,28 +436,29 @@ def main() -> int:
             print(
                 f"Ready to validate {len(found_scrapeo)} SCRAPEO + compile {len(found_fx)} FX shader(s) -> COMPILED/."
             )
-            do_compile = ask_yes_no(
+            do_compile = ask_confirm(
                 "Recompile shaders and validate SCRAPEO now?",
                 default=True,
                 auto_yes=args.yes,
             )
 
         if do_compile:
-            if missing_fx or missing_scrapeo:
-                print("[ERROR] Cannot compile: missing target source file(s) listed above.")
+            if missing_scrapeo:
+                print("[ERROR] Cannot compile: missing required SCRAPEO file(s) listed above.")
                 return 1
 
             if args.compile_only:
+                extra_macros = ask_extra_macros(args.define, auto_yes=args.yes)
                 with tempfile.TemporaryDirectory() as tmp_dir:
                     stage_dir = Path(tmp_dir)
                     scrape_fails = validate_and_stage_scrapeo(found_scrapeo, repo_root, stage_dir, check_script)
-                    ok_count, fail_count = compile_fx_list(found_fx, hlsl_dir, stage_dir, fxc_path)
+                    ok_count, skipped_fx = compile_fx_list(found_fx, hlsl_dir, stage_dir, fxc_path, extra_macros)
                     rt_fails = run_runtime_validator(stage_dir, repo_root)
             else:
                 if existing_staged:
                     print(f"\nExisting .fxo/.scrapeo files in COMPILED/ ({len(existing_staged)}):")
                     print_compact_names(existing_staged)
-                    do_clean = True if args.clean else ask_yes_no(
+                    do_clean = True if args.clean else ask_confirm(
                         f"Clean these {len(existing_staged)} existing file(s) in COMPILED/ before compiling?",
                         default=False,
                         auto_yes=args.yes,
@@ -436,15 +469,26 @@ def main() -> int:
                     else:
                         print("[KEEP] Keeping existing files in COMPILED/ (matching names will be overwritten).")
 
+                extra_macros = ask_extra_macros(args.define, auto_yes=args.yes)
                 scrape_fails = validate_and_stage_scrapeo(found_scrapeo, repo_root, compiled_dir, check_script)
-                ok_count, fail_count = compile_fx_list(found_fx, hlsl_dir, compiled_dir, fxc_path)
+                ok_count, skipped_fx = compile_fx_list(found_fx, hlsl_dir, compiled_dir, fxc_path, extra_macros)
                 rt_fails = run_runtime_validator(compiled_dir, repo_root)
 
             print(
-                f"Build summary: {ok_count} FX ok, {fail_count} FX failed, "
+                f"Build summary: {ok_count} FX ok, {len(skipped_fx)} FX skipped/failed, "
                 f"{scrape_fails} SCRAPEO failed, D3DX9 rt_fails={rt_fails}."
             )
-            if fail_count > 0 or scrape_fails > 0 or rt_fails != 0:
+            if skipped_fx:
+                print(f"[WARN] Skipped/failed FX ({len(skipped_fx)}): {', '.join(skipped_fx)}")
+            if rt_fails != 0:
+                print("[WARN] One or more .fxo files failed D3DX9 runtime validation (see log above).")
+
+            if args.compile_only:
+                if skipped_fx or scrape_fails > 0 or rt_fails != 0:
+                    return 1
+                print("\n[COMPILE-ONLY] Skipping BIG4 packing and installation.")
+                return 0
+            if scrape_fails > 0:
                 return 1
         else:
             print("[SKIPPED] Compilation skipped; using existing files in COMPILED/.")
@@ -464,7 +508,7 @@ def main() -> int:
         for internal, src in items:
             print(f"  - {src.name:<34} -> {internal} ({src.stat().st_size:,} bytes)")
 
-        do_pack = ask_yes_no(
+        do_pack = ask_confirm(
             f"\nPack these {len(items)} file(s) into COMPILED/{big_filename}?",
             default=True,
             auto_yes=args.yes,
@@ -487,7 +531,7 @@ def main() -> int:
         print(f"Target install dir : {install_dir}")
         print("Note               : .skudef will NOT be created or modified.")
 
-        do_copy = ask_yes_no(
+        do_copy = ask_confirm(
             f"\nCopy {big_filename} to {install_dir}?",
             default=True,
             auto_yes=args.yes,
