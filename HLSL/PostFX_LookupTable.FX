@@ -29,7 +29,7 @@ References:
 // ============================================================================
 
 static const float POSTFX_BLOOM_INNER_WEIGHT = 1.5;                                // Inner 256x256 bloom layer linear blend weight
-static const float POSTFX_BLOOM_OUTER_WEIGHT = 2.5;                                // Outer 64x64 bloom layer linear blend weight
+static const float POSTFX_BLOOM_OUTER_WEIGHT = 1.0;                                // Outer 64x64 bloom layer linear blend weight
 
 static const float POSTFX_LUT_SIZE           = 32.0;                               // Official RA3 3D Film LUT dimension (32x32x32)
 static const float POSTFX_LUT_COORD_SCALE    = (POSTFX_LUT_SIZE - 1.0) / POSTFX_LUT_SIZE; // 31/32
@@ -144,13 +144,13 @@ float4 BlendFactor
 <
     string UIWidget = "None";
     string SasBindAddress = "PostEffect.LookupTable.BlendFactor";
-> = float4(1.0, 1.0, 1.0, 1.0);
+> = float4(1, 1, 1, 1);
 
 float3 ExposureLevel
 <
     string UIWidget = "None";
     string SasBindAddress = "PostEffect.LookupTable.ExposureLevel";
-> = float3(1.0, 1.0, 1.0);
+> = float3(1, 1, 1);
 
 float BloomIntensity
 <
@@ -199,7 +199,7 @@ float4 PS_PostFXLookupTable(VSOutput In, uniform bool applyLUT, uniform bool app
     float3 tmSqrt         = sqrt(color);                                           // Unclamped Gamma 2.0 (allows hard clip > 1.0)
     float3 tmSaturateSqrt = saturate(tmSqrt);                                      // Clamped Gamma 2.0 reference
 
-    color = saturate(tmSaturateSqrt * 0.375 + tmRolloff * 0.625);
+    color = saturate(tmSaturateSqrt * 0.25 + tmRolloff * 0.75);
 
     // 4. Optional vanilla 3D color-grading LUT aligned to 32x32x32 texel centers [0.5/32, 31.5/32]
     if (applyLUT)

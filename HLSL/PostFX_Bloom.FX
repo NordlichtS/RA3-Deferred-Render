@@ -3,12 +3,14 @@ PostFX_Bloom.FX — Dual-Layer Temporal Kawase Bloom (256x256 + 64x64 FP16)
 [ALLOW_INCLUDE: NO - Standalone FX]
 
 - Purpose:
-  Replaces vanilla 6-texture/11-pass bloom with 2-pass fixed-square FP16
-  temporal Kawase bloom (256x256 inner + 64x64 outer).
+  Replaces vanilla 6-texture/11-pass bloom with 3-pass fixed-square FP16
+  temporal Kawase bloom (256x256 inner update + 5-tap cross blur + 64x64 outer).
 - Completed:
   * Implemented uniform 3x3 (9-tap) bilinear inner downsample + [0.5, 2.0] (1.0 pivot)
     C1 Bezier soft-knee (uncapped linear above 2.0), unbounded FP16 inner.a (>2.0) boost
-    channel, 0.75/1.75 subpixel 8-tap Kawase blur, and OLD/NEW EMA history.
+    channel, 0.75/1.75 subpixel 8-tap Kawase blur, 5-tap subpixel cross blur
+    (Work -> History, eliminating unblurred frame-1 squares), and 0.50/0.50 inner +
+    0.75/0.25 outer OLD/NEW EMA history.
 - Planned:
   * Verify in-game halo spread, resolution-switch history cleanliness, and Particle/Laser bloom.
 - Caveats:
@@ -56,13 +58,18 @@ static const float  BLOOM_KNEE_LINEAR_PIVOT     = 1.0;                  // Asymp
 static const float  BLOOM_ALPHA_MASK_THRESHOLD  = 2.0;                  // Exposed channel threshold marking ultra-bright VFX in inner.a
 static const float  BLOOM_ALPHA_MASK_SCALE      = 0.25;                 // Unclamped FP16 slope above 2.0 stored in inner.a
 
-static const float  BLOOM_INNER_OLD_WEIGHT      = 0.75;                 // Inner layer temporal history weight (stronger retention)
-static const float  BLOOM_INNER_NEW_WEIGHT      = 0.25;                 // Inner layer current frame weight
-static const float  BLOOM_OUTER_OLD_WEIGHT      = 0.50;                 // Outer layer temporal history weight (snappier response)
-static const float  BLOOM_OUTER_NEW_WEIGHT      = 0.50;                 // Outer layer current frame weight
+static const float  BLOOM_CROSS_ARM_OFFSET      = 1.25 * BLOOM_INNER_INV_RES; // 1.25-texel axial cross offset on 256x256 (0.75*±1 + 0.25*±2)
+static const float  BLOOM_CROSS_CENTER_WEIGHT   = 1.0 / 3.0;            // Center weight for 5-tap inner cross blur
+static const float  BLOOM_CROSS_ARM_WEIGHT      = 1.0 / 6.0;            // Per-arm weight (1/3 + 4 * 1/6 = 1.0)
+
+static const float  BLOOM_INNER_OLD_WEIGHT      = 0.50;                 // Inner layer temporal history weight (snappier response)
+static const float  BLOOM_INNER_NEW_WEIGHT      = 0.50;                 // Inner layer current frame weight
+static const float  BLOOM_OUTER_OLD_WEIGHT      = 0.75;                 // Outer layer temporal history weight (stronger retention)
+static const float  BLOOM_OUTER_NEW_WEIGHT      = 0.25;                 // Outer layer current frame weight
 
 static const float  BLOOM_OUTER_BOOST_BASE      = 0.5;                  // Base outer layer weight for mild highlights (inner.a = 0)
 static const float  BLOOM_OUTER_BOOST_GAIN      = 1.0;                  // Unclamped linear gain per unit FP16 inner.a
+// note that both layer's add weight is in PostFX_LookupTable.FX , not here.
 
 // ============================================================================
 // Textures, Samplers & Vanilla SAS Primer Parameters
@@ -168,7 +175,7 @@ float3 ExposureLevel
 <
     string UIWidget = "None";
     string SasBindAddress = "PostEffect.LookupTable.ExposureLevel";
-> = float3(1.0, 1.0, 1.0);
+> = float3(1, 1, 1);
 
 // Note: Preserved vanilla SAS primer declarations so SCRAPE ResolveConstant knows type/dimensions.
 float2 TextureSizeHigh
@@ -258,7 +265,7 @@ float3 SampleKawase8Tap(sampler2D historySampler, float2 uv, float invRes)
 }
 
 // ============================================================================
-// Pixel Shaders: 9+8 = 17 texld Inner & 4+8 = 12 texld Outer Uncapped Bloom
+// Pixel Shaders: 9+8 = 17 texld Inner, 5 texld Cross Blur & 4+8 = 12 texld Outer Uncapped Bloom
 // ============================================================================
 
 // Pass 1 (256x256): Uniform 3x3 9-tap extraction on FrameBuffer + 8-tap Kawase blur on InnerHistory = 17 texld
@@ -284,11 +291,27 @@ float4 PS_TemporalBloomInnerUpdate(VSOutput In) : COLOR
     float3 currentInput = sumExcess * (1.0 / 9.0);                        // Equal-weight 9-tap average (uncapped)
     float  ultraBrightA = max(0.0, (MaxChannel3(maxExposed) - BLOOM_ALPHA_MASK_THRESHOLD) * BLOOM_ALPHA_MASK_SCALE); // Unclamped FP16 >2.0 tag
 
-    // 8-tap subpixel Kawase blur on Deferred.BloomInnerHistory and strong-retention EMA blend (0.75 / 0.25)
+    // 8-tap subpixel Kawase blur on Deferred.BloomInnerHistory and snappy EMA blend (0.50 / 0.50)
     float3 blurredHistory = SampleKawase8Tap(BloomInnerHistorySampler, uv, BLOOM_INNER_INV_RES); // Taps 10..17
     float3 blendedRgb     = BLOOM_INNER_OLD_WEIGHT * blurredHistory + BLOOM_INNER_NEW_WEIGHT * currentInput;
 
     return float4(blendedRgb, ultraBrightA);
+}
+
+// Pass 1b (256x256): 5-tap subpixel cross blur (Work -> History) filtering RGBA simultaneously = 5 texld
+float4 PS_TemporalBloomInnerCrossBlur(VSOutput In) : COLOR
+{
+    float2 uv = In.TexCoord;
+    float  o  = BLOOM_CROSS_ARM_OFFSET;
+
+    float4 center = tex2D(SourceTextureSampler, uv);                      // Tap 1: center pixel
+    float4 armSum = 0.0;
+    armSum += tex2D(SourceTextureSampler, uv + float2(-o, 0.0));          // Tap 2: left arm
+    armSum += tex2D(SourceTextureSampler, uv + float2( o, 0.0));          // Tap 3: right arm
+    armSum += tex2D(SourceTextureSampler, uv + float2(0.0, -o));          // Tap 4: top arm
+    armSum += tex2D(SourceTextureSampler, uv + float2(0.0,  o));          // Tap 5: bottom arm
+
+    return max(0.0, center * BLOOM_CROSS_CENTER_WEIGHT + armSum * BLOOM_CROSS_ARM_WEIGHT);
 }
 
 // Pass 2 (64x64): Uniform 2x2 4-tap downsample on BloomInner (SourceTexture) + 8-tap Kawase blur on OuterHistory = 12 texld
@@ -309,7 +332,7 @@ float4 PS_TemporalBloomOuterUpdate(VSOutput In) : COLOR
 
     float3 currentInput   = (b0 + b1 + b2 + b3) * 0.25;                   // Equal-weight 4-tap average into 64x64 (uncapped)
 
-    // 8-tap subpixel Kawase blur (0.75 / 1.75) on Deferred.BloomOuterHistory and snappy EMA blend (0.50 / 0.50)
+    // 8-tap subpixel Kawase blur (0.75 / 1.75) on Deferred.BloomOuterHistory and strong-retention EMA blend (0.75 / 0.25)
     float3 blurredHistory = SampleKawase8Tap(BloomOuterHistorySampler, uv, BLOOM_OUTER_INV_RES); // Taps 5..12
     float3 blendedRgb     = BLOOM_OUTER_OLD_WEIGHT * blurredHistory + BLOOM_OUTER_NEW_WEIGHT * currentInput;
 
@@ -326,6 +349,26 @@ technique TemporalBloomInnerUpdate
     {
         VertexShader = compile vs_3_0 VS_PostFXBloom();
         PixelShader  = compile ps_3_0 PS_TemporalBloomInnerUpdate();
+
+        ZEnable          = false;
+        ZWriteEnable     = false;
+        ZFunc            = 4;
+        CullMode         = None;
+        FillMode         = SOLID;
+        AlphaBlendEnable = false;
+        SrcBlend         = 2;
+        DestBlend        = 1;
+        AlphaTestEnable  = false;
+        StencilEnable    = false;
+    }
+}
+
+technique TemporalBloomInnerCrossBlur
+{
+    pass P0
+    {
+        VertexShader = compile vs_3_0 VS_PostFXBloom();
+        PixelShader  = compile ps_3_0 PS_TemporalBloomInnerCrossBlur();
 
         ZEnable          = false;
         ZWriteEnable     = false;
