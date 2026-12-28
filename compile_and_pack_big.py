@@ -66,12 +66,37 @@ def validate_mod_name(mod_name: str) -> None:
         )
 
 
-def ask_confirm(prompt: str, *, default: bool = True, auto_yes: bool = False) -> bool:
+PROMPTS_EN: dict[str, str] = {
+    "confirm_suffix": "[1/0, default {default}]",
+    "confirm_invalid": "  Please enter '1' (execute) or '0' (skip).",
+    "compile_prompt": "Recompile shaders and validate SCRAPEO now?",
+    "clean_prompt": "Clean these {count} existing file(s) in COMPILED/ before compiling?",
+    "cli_macros": "CLI extra macro(s): {macros}",
+    "macro_prompt": "Extra MACRO(s) to #define for all shaders (space-separated, e.g. ENV_CUSTOM; Enter for none): ",
+    "macro_invalid": "  [INVALID] {error}",
+    "macro_err_sep": "Only spaces are allowed as separators (no tabs/newlines).",
+    "macro_err_comma": "Use spaces only to separate macros (commas/semicolons are not allowed).",
+    "macro_err_prefix": "Invalid macro '{tok}': do not include /D or -D prefix.",
+    "macro_err_format": "Invalid macro '{tok}': expected NAME or NAME=VALUE.",
+    "pack_prompt": "\nPack these {count} file(s) into COMPILED/{big_filename}?",
+    "copy_prompt": "\nCopy {big_filename} to {install_dir}?",
+    "exit_pause": "\nPress Enter to exit...",
+}
+
+
+def ask_confirm(
+    prompt: str,
+    *,
+    default: bool = True,
+    auto_yes: bool = False,
+    prompts: dict[str, str] | None = None,
+) -> bool:
     """Prompts user with [1=Run / 0=Skip]; returns default on empty input or auto_yes mode."""
     if auto_yes:
         return default
+    msg = prompts or PROMPTS_EN
     default_digit = "1" if default else "0"
-    suffix = f"[1/0, default {default_digit}]"
+    suffix = msg["confirm_suffix"].format(default=default_digit)
     while True:
         try:
             ans = input(f"{prompt} {suffix}: ").strip()
@@ -83,38 +108,45 @@ def ask_confirm(prompt: str, *, default: bool = True, auto_yes: bool = False) ->
             return True
         if ans == "0":
             return False
-        print("  Please enter '1' (execute) or '0' (skip).")
+        print(msg["confirm_invalid"])
 
 
 _MACRO_TOKEN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:=[^\s,;]+)?$")
 
 
-def parse_macro_list(raw: str) -> list[str]:
+def parse_macro_list(raw: str, prompts: dict[str, str] | None = None) -> list[str]:
     """Parses space-separated macro definitions strictly (single or multiple spaces only)."""
+    msg = prompts or PROMPTS_EN
     if "\t" in raw or "\r" in raw or "\n" in raw:
-        raise ValueError("Only spaces are allowed as separators (no tabs/newlines).")
+        raise ValueError(msg["macro_err_sep"])
     stripped = raw.strip(" ")
     if not stripped:
         return []
     if "," in stripped or ";" in stripped:
-        raise ValueError("Use spaces only to separate macros (commas/semicolons are not allowed).")
+        raise ValueError(msg["macro_err_comma"])
 
     macros: list[str] = []
     for tok in re.split(r" +", stripped):
         if tok.startswith(("/D", "-D", "/", "-")):
-            raise ValueError(f"Invalid macro '{tok}': do not include /D or -D prefix.")
+            raise ValueError(msg["macro_err_prefix"].format(tok=tok))
         if not _MACRO_TOKEN_RE.match(tok):
-            raise ValueError(f"Invalid macro '{tok}': expected NAME or NAME=VALUE.")
+            raise ValueError(msg["macro_err_format"].format(tok=tok))
         if tok not in macros:
             macros.append(tok)
     return macros
 
 
-def ask_extra_macros(cli_macros: list[str], *, auto_yes: bool = False) -> list[str]:
+def ask_extra_macros(
+    cli_macros: list[str],
+    *,
+    auto_yes: bool = False,
+    prompts: dict[str, str] | None = None,
+) -> list[str]:
     """Collects optional extra /D macros from CLI flags and strict space-separated interactive prompt."""
+    msg = prompts or PROMPTS_EN
     macros: list[str] = []
     for item in cli_macros:
-        for m in parse_macro_list(item):
+        for m in parse_macro_list(item, prompts=msg):
             if m not in macros:
                 macros.append(m)
 
@@ -122,19 +154,17 @@ def ask_extra_macros(cli_macros: list[str], *, auto_yes: bool = False) -> list[s
         return macros
 
     if macros:
-        print(f"CLI extra macro(s): {', '.join(macros)}")
+        print(msg["cli_macros"].format(macros=", ".join(macros)))
     while True:
         try:
-            raw = input(
-                "Extra MACRO(s) to #define for all shaders (space-separated, e.g. ENV_CUSTOM; Enter for none): "
-            )
+            raw = input(msg["macro_prompt"])
         except EOFError:
             raw = ""
         try:
-            entered = parse_macro_list(raw)
+            entered = parse_macro_list(raw, prompts=msg)
             break
         except ValueError as exc:
-            print(f"  [INVALID] {exc}")
+            print(msg["macro_invalid"].format(error=exc))
 
     for m in entered:
         if m not in macros:
@@ -381,7 +411,8 @@ def print_compact_names(paths: list[Path], cols: int = 3) -> None:
         print(f"    {row}")
 
 
-def main() -> int:
+def main(prompts: dict[str, str] | None = None) -> int:
+    msg = {**PROMPTS_EN, **(prompts or {})}
     parser = argparse.ArgumentParser(description="Compile HLSL shaders, validate SCRAPEO, and pack RA3 BIG4 mod")
     parser.add_argument("-y", "--yes", action="store_true", help="Non-interactive mode (accept default prompt answers)")
     parser.add_argument("--no-pause", action="store_true", help="Do not pause for Enter before exiting")
@@ -437,9 +468,10 @@ def main() -> int:
                 f"Ready to validate {len(found_scrapeo)} SCRAPEO + compile {len(found_fx)} FX shader(s) -> COMPILED/."
             )
             do_compile = ask_confirm(
-                "Recompile shaders and validate SCRAPEO now?",
+                msg["compile_prompt"],
                 default=True,
                 auto_yes=args.yes,
+                prompts=msg,
             )
 
         if do_compile:
@@ -448,7 +480,7 @@ def main() -> int:
                 return 1
 
             if args.compile_only:
-                extra_macros = ask_extra_macros(args.define, auto_yes=args.yes)
+                extra_macros = ask_extra_macros(args.define, auto_yes=args.yes, prompts=msg)
                 with tempfile.TemporaryDirectory() as tmp_dir:
                     stage_dir = Path(tmp_dir)
                     scrape_fails = validate_and_stage_scrapeo(found_scrapeo, repo_root, stage_dir, check_script)
@@ -459,9 +491,10 @@ def main() -> int:
                     print(f"\nExisting .fxo/.scrapeo files in COMPILED/ ({len(existing_staged)}):")
                     print_compact_names(existing_staged)
                     do_clean = True if args.clean else ask_confirm(
-                        f"Clean these {len(existing_staged)} existing file(s) in COMPILED/ before compiling?",
+                        msg["clean_prompt"].format(count=len(existing_staged)),
                         default=False,
                         auto_yes=args.yes,
+                        prompts=msg,
                     )
                     if do_clean:
                         removed = clean_staged_files(existing_staged)
@@ -469,7 +502,7 @@ def main() -> int:
                     else:
                         print("[KEEP] Keeping existing files in COMPILED/ (matching names will be overwritten).")
 
-                extra_macros = ask_extra_macros(args.define, auto_yes=args.yes)
+                extra_macros = ask_extra_macros(args.define, auto_yes=args.yes, prompts=msg)
                 scrape_fails = validate_and_stage_scrapeo(found_scrapeo, repo_root, compiled_dir, check_script)
                 ok_count, skipped_fx = compile_fx_list(found_fx, hlsl_dir, compiled_dir, fxc_path, extra_macros)
                 rt_fails = run_runtime_validator(compiled_dir, repo_root)
@@ -509,9 +542,10 @@ def main() -> int:
             print(f"  - {src.name:<34} -> {internal} ({src.stat().st_size:,} bytes)")
 
         do_pack = ask_confirm(
-            f"\nPack these {len(items)} file(s) into COMPILED/{big_filename}?",
+            msg["pack_prompt"].format(count=len(items), big_filename=big_filename),
             default=True,
             auto_yes=args.yes,
+            prompts=msg,
         )
         if do_pack:
             total_size = build_big4(items, big_path)
@@ -532,9 +566,10 @@ def main() -> int:
         print("Note               : .skudef will NOT be created or modified.")
 
         do_copy = ask_confirm(
-            f"\nCopy {big_filename} to {install_dir}?",
+            msg["copy_prompt"].format(big_filename=big_filename, install_dir=install_dir),
             default=True,
             auto_yes=args.yes,
+            prompts=msg,
         )
         if do_copy:
             install_dir.mkdir(parents=True, exist_ok=True)
@@ -549,7 +584,7 @@ def main() -> int:
     finally:
         if not args.no_pause:
             try:
-                input("\nPress Enter to exit...")
+                input(msg["exit_pause"])
             except EOFError:
                 pass
 

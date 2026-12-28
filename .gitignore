@@ -73,7 +73,7 @@ desktop.ini
 !README.md
 !README.zh-CN.md
 !ingame.scrapeo
-!compile_and_pack_big.py
+!*.py
 !HLSL/
 !MAX_PREVIEW/
 !tools/
@@ -89,7 +89,7 @@ HLSL/*
 tools/*
 !tools/fxc.exe
 !tools/check_scrape.js
-!tools/validate_fxo_d3dx.py
+!tools/*.py
 
 # 6. MAX_PREVIEW/: track ONLY 3ds Max preview .fx/.fxh shaders
 MAX_PREVIEW/*
