@@ -1,15 +1,17 @@
 /* ============================================================================
 ForwardSpecialShell.fxh — Pure Forward Translucent Special Shell Family
-[ALLOW_INCLUDE: YES] (Include ONLY from *FormationPreview.FX, *ChronoRift.FX, BasicW3DHolographic.FX)
+[ALLOW_INCLUDE: YES] (Include ONLY from *FormationPreview.FX, *ChronoRift.FX, BasicW3DHolographic.FX, ObjectsStealthed.FX)
 
 - Purpose:
   Unified pure-forward translucent shell shaders excluded from G-Buffer:
   1) SHELL_MODE_FORMATION_PREVIEW (StaticSort1, 0 textures, 0 vertex normals, relative-world 3D oblique grid + scanline, no faction color, _CreateDepthMap)
   2) SHELL_MODE_CHRONO_RIFT       (StaticSort2, 0 textures, 0 vertex normals, POINT + SOLID + _CreateDepthMap)
-  3) SHELL_MODE_HOLOGRAPHIC       (StaticSort3, 0 textures, 0 vertex normals, relative-world 3D oblique grid + slow scroll + faction color)
+  3) SHELL_MODE_HOLOGRAPHIC       (StaticSort3, 0 textures, 0 vertex normals, relative-world 3D oblique grid + scroll + faction color)
+  4) SHELL_MODE_STEALTHED         (StaticSort3, 0 textures, 0 vertex normals, absolute-world 3D oblique grid + interlaced VPOS.y Fresnel + faction color + alpha blend)
 - Completed:
+  * Added SHELL_MODE_STEALTHED (PS_Stealthed) sharing EvaluateHoloGridMask() and GetFacetFresnelCheap().
   * Split PS_HoloGrid (scroll + faction color) and PS_FormationPreview (scanline + cheap edge CA).
-  * Tuned HOLO_GRID_SCROLL_SPEED = 4.0, HOLO_FRESNEL_POWER = 2.0, HOLO_MIN_FLOOR = 1/64, HOLO_BRIGHTNESS = 0.5.
+  * Tuned HOLO_GRID_SCROLL_SPEED = 4.0, HOLO_FRESNEL_POWER = 2, HOLO_MIN_FLOOR = 0, HOLO_BRIGHTNESS = 1.
   * Relative-world-space object center from World[3] (0-bone) or WorldBones[1].xyz (skinned).
 - Planned:
   * Calibrate linear HDR brightness, Fresnel power, and CA strength against PostFX_Bloom in-game.
@@ -67,6 +69,10 @@ static const float  FPREV_SCAN_SHARPNESS     = 8.0;         // Scanline sharpeni
 static const float  FPREV_SCAN_BOOST         = 0.75;        // Scanline brightness boost
 static const float  FPREV_CA_STRENGTH        = 4.0;         // Edge R/B chromatic aberration strength (0 = pure white)
 
+// Stealthed overlay parameters (alpha blend, absolute world grid, interlaced VPOS.y Fresnel)
+static const float  STEALTH_BRIGHTNESS       = 1.0;         // Linear faction color multiplier
+static const float  STEALTH_OPACITY_SCALE    = 1.0;         // Overall alpha opacity multiplier
+
 #endif
 
 // ============================================================================
@@ -93,13 +99,13 @@ struct VSOutputShell
     float  PointSize : PSIZE;
     float  Opacity   : TEXCOORD4;
 };
-#else // SHELL_MODE_HOLOGRAPHIC || SHELL_MODE_FORMATION_PREVIEW
+#else // SHELL_MODE_HOLOGRAPHIC || SHELL_MODE_FORMATION_PREVIEW || SHELL_MODE_STEALTHED
 struct VSOutputHoloGrid
 {
-    float4 Position    : POSITION;
-    float3 WorldPE     : TEXCOORD0;
-    float3 RelWorldPos : TEXCOORD1;
-    float  Opacity     : TEXCOORD2;
+    float4 Position     : POSITION;
+    float3 WorldPE      : TEXCOORD0;
+    float3 GridWorldPos : TEXCOORD1;
+    float  Opacity      : TEXCOORD2;
 };
 #endif
 
@@ -168,7 +174,7 @@ VSOutputShell VS_Shell(VSInputShell i, uniform int BonePerVertex)
     Out.Opacity   = i.color0.a * boneAlpha * OpacityOverride;
     return Out;
 }
-#else // SHELL_MODE_HOLOGRAPHIC || SHELL_MODE_FORMATION_PREVIEW
+#else // SHELL_MODE_HOLOGRAPHIC || SHELL_MODE_FORMATION_PREVIEW || SHELL_MODE_STEALTHED
 VSOutputHoloGrid VS_HoloGrid(VSInputShell i, uniform int BonePerVertex)
 {
     VSOutputHoloGrid Out;
@@ -177,10 +183,14 @@ VSOutputHoloGrid VS_HoloGrid(VSInputShell i, uniform int BonePerVertex)
     float  boneAlpha;
     TransformShellVertex(i, BonePerVertex, worldPos, relWorldPos, boneAlpha);
 
-    Out.Position    = mul(float4(worldPos, 1), ViewProjection);
-    Out.WorldPE     = worldPos - EyePosition;
-    Out.RelWorldPos = relWorldPos;
-    Out.Opacity     = boneAlpha * OpacityOverride;
+    Out.Position     = mul(float4(worldPos, 1), ViewProjection);
+    Out.WorldPE      = worldPos - EyePosition;
+#if defined(SHELL_MODE_STEALTHED)
+    Out.GridWorldPos = worldPos;                                    // Absolute world space for stealthed grid
+#else
+    Out.GridWorldPos = relWorldPos;                                 // Relative to object center
+#endif
+    Out.Opacity      = boneAlpha * OpacityOverride;
     return Out;
 }
 #endif
@@ -255,12 +265,12 @@ float EvaluateHoloGridMask(float3 gridCoord)
 float4 PS_FormationPreview(VSOutputHoloGrid i) : COLOR
 {
     // Relative-world 3D oblique grid (no vertical scroll) + facet Fresnel
-    float blockMask = EvaluateHoloGridMask(i.RelWorldPos);
+    float blockMask = EvaluateHoloGridMask(i.GridWorldPos);
     float fresnel   = pow(GetFacetFresnelCheap(i.WorldPE), HOLO_FRESNEL_POWER);
     float intensity = min(blockMask, fresnel);
 
     // Fast large-interval upward vertical scanline (no pow)
-    float scanPhase = frac(i.RelWorldPos.z * FPREV_SCAN_INV_PERIOD - Time * FPREV_SCAN_SPEED);
+    float scanPhase = frac(i.GridWorldPos.z * FPREV_SCAN_INV_PERIOD - Time * FPREV_SCAN_SPEED);
     float scanLine  = saturate(scanPhase * FPREV_SCAN_SHARPNESS - (FPREV_SCAN_SHARPNESS - 1.0));
     intensity      += scanLine * blockMask * FPREV_SCAN_BOOST;
 
@@ -272,12 +282,31 @@ float4 PS_FormationPreview(VSOutputHoloGrid i) : COLOR
     return float4(caTint * finalLum, 1);
 }
 
+#elif defined(SHELL_MODE_STEALTHED)
+
+float4 PS_Stealthed(VSOutputHoloGrid i, float2 vpos : VPOS) : COLOR
+{
+    // Absolute-world 3D oblique grid (static, no scanline)
+    float blockMask   = EvaluateHoloGridMask(i.GridWorldPos);
+
+    // Interlaced VPOS.y scanline pattern: power 1 on even rows, power 2 on odd rows
+    float fresnelBase = GetFacetFresnelCheap(i.WorldPE);
+    float isOddRow    = frac((vpos.y + 0.5) * 0.5);                 // ~0.25 even, ~0.75 odd
+    float fresnel     = (isOddRow >= 0.5) ? (fresnelBase * fresnelBase) : (fresnelBase);
+
+    // Faction tint (Gamma 2.0 sRGB -> Linear HDR), alpha driven by Fresnel * grid * boneAlpha * OpacityOverride
+    float3 rawColor   = GetFactionColorSafe();
+    float3 baseColor  = rawColor * rawColor;
+    float  alpha      = saturate(fresnel * blockMask * i.Opacity * STEALTH_OPACITY_SCALE);
+    return float4(baseColor * STEALTH_BRIGHTNESS, alpha);
+}
+
 #else // SHELL_MODE_HOLOGRAPHIC
 
 float4 PS_HoloGrid(VSOutputHoloGrid i) : COLOR
 {
     // Relative-world 3D oblique grid with upward (+Z) scroll + facet Fresnel
-    float3 gridCoord = i.RelWorldPos;
+    float3 gridCoord = i.GridWorldPos;
     gridCoord.z     -= Time * HOLO_GRID_SCROLL_SPEED;
     float blockMask  = EvaluateHoloGridMask(gridCoord);
     float fresnel    = pow(GetFacetFresnelCheap(i.WorldPE), HOLO_FRESNEL_POWER);
@@ -345,6 +374,13 @@ technique Default
         FillMode         = SOLID;
         ZEnable          = true; ZFunc = 2; ZWriteEnable = false; CullMode = 2; // ZFunc = 2 (LESS, no equal)
         AlphaTestEnable  = false; AlphaBlendEnable = true; SrcBlend = 2; DestBlend = 2; // ONE + ONE additive
+        ColorWriteEnable = 7; StencilEnable = false;
+#elif defined(SHELL_MODE_STEALTHED)
+        VertexShader     = VS_HoloGrid_Arr[ Shell_VSchooserExpr() ];
+        PixelShader      = compile ps_3_0 PS_Stealthed();
+        FillMode         = SOLID;
+        ZEnable          = true; ZFunc = 2; ZWriteEnable = false; CullMode = 2; // ZFunc = 2 (LESS, no equal)
+        AlphaTestEnable  = false; AlphaBlendEnable = true; SrcBlend = 5; DestBlend = 6; // SRCALPHA / INVSRCALPHA
         ColorWriteEnable = 7; StencilEnable = false;
 #else // SHELL_MODE_HOLOGRAPHIC
         VertexShader     = VS_HoloGrid_Arr[ Shell_VSchooserExpr() ];
