@@ -1181,7 +1181,7 @@ proc renderDeferredLocalLights
 	callproc clearDeferredPropEmissiveOverrides
 	endevent DeferredPropEmissivePass
 
-	// Pass B: Terrain/Props/Infantry/Foliage pseudo-tiled PointLight[8] (Hardware Early-Stencil bit 2 == 0)
+	// Pass B: Terrain surface (EQUAL, N.H) then Group B overlay (GREATEREQUAL, R.L); Stencil bit 2 != 1 -> set 1
 	beginevent TerrainPointLightPass
 	setdepth DepthBuffer
 	callproc setFrameRenderTarget
@@ -1191,6 +1191,8 @@ proc renderDeferredLocalLights
 	setcamera Viewer
 	visibleobjects Frame
 	setshaderoverride TerrainShader TerrainPointLightMRT
+	renderTerrain
+	setshaderoverride TerrainShader TerrainPointLightOverlay
 	renderTerrain
 	clearshaderoverride TerrainShader
 	endevent TerrainPointLightPass

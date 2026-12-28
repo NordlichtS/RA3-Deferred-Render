@@ -4,7 +4,9 @@ Terrain.FX — Direct World-Space Terrain, Road, Scorch & Pseudo-Tiled PointLigh
 
 - Purpose:
   Renders terrain tiles, roads, scorch marks into 4-MRT/3-MRT G-Buffer,
-  evaluates pseudo-tiled PointLight[8] via Hardware Early-Stencil (bit 2 == 0),
+  evaluates two-subpass pseudo-tiled PointLight[8] with Stencil bit 2 NotEqual/Replace
+  (TerrainPointLightMRT: ZFunc=EQUAL N.H surface; TerrainPointLightOverlay: ZFunc=GREATEREQUAL
+  R.L Group B objects above terrain with VS dark-chunk culling),
   and renders dual-pass water reflections (TerrainTileRefl).
 - Completed:
   * Fixed inverted terrain tangent basis in VS, set MipMapLodBias=-0.5, and
@@ -913,12 +915,26 @@ VSOutputTerrainPointLight VS_TerrainPointLight(float4 Position_BlendWeight1 : PO
     return Out;
 }
 
-float4 PS_TerrainPointLightMRT(VSOutputTerrainPointLight In, float2 vpos : VPOS) : COLOR
+VSOutputTerrainPointLight VS_TerrainPointLightOverlay(float4 Position_BlendWeight1 : POSITION)
 {
-    // Early exit when no local point lights are assigned to this terrain chunk
+    VSOutputTerrainPointLight Out;
     if (NumPointLights <= 0)
     {
-        clip(-1.0);
+        Out.Position = float4(0.0, 0.0, -2.0, 1.0);                // Cull dark chunks in VS (zero fillrate; never steals Stencil bit 2)
+        Out.WorldPE  = float3(0.0, 0.0, 0.0);
+        return Out;
+    }
+    Out.Position = mul(float4(Position_BlendWeight1.xyz, 1.0), ViewProjection);
+    Out.WorldPE  = Position_BlendWeight1.xyz - EyePosition;        // Camera-relative ray for linear DepthTexture reconstruction
+    return Out;
+}
+
+float4 PS_TerrainPointLightMRT(VSOutputTerrainPointLight In, float2 vpos : VPOS, uniform bool useHalfVector) : COLOR
+{
+    // Early exit returning 0 (zero clip() unlocks Hardware Early-Z/Stencil & stamps bit 2 on dark foreground chunks)
+    if (NumPointLights <= 0)
+    {
+        return float4(0.0, 0.0, 0.0, 0.0);
     }
 
     // Reconstruct pixel-exact screen UV from VPOS and sample G-Buffer + linear DepthTexture
@@ -929,7 +945,7 @@ float4 PS_TerrainPointLightMRT(VSOutputTerrainPointLight In, float2 vpos : VPOS)
     int    matId = DecodeGBufferMatID(rt1.a);                       // Unpack exact 8-bit integer MatID from RT1.a
     if ((matId == COMMON_MATID_SKY) || (matId == COMMON_MATID_UNLIT))
     {
-        clip(-1.0);                                                 // Skip sky and unlit pixels
+        return float4(0.0, 0.0, 0.0, 0.0);                          // Skip sky and unlit pixels without texkill
     }
 
     // Reconstruct camera-relative WorldPos from linear View-Z DepthTexture and chunk ray
@@ -947,10 +963,16 @@ float4 PS_TerrainPointLightMRT(VSOutputTerrainPointLight In, float2 vpos : VPOS)
     float  linearRoughness     = (rt1.b * 255.0 + 1.0) / 256.0;     // Non-zero linear roughness in [1/256, 1.0]
     float3 diffuseAlbedo       = baseColorLinear * (1.0 - metalness); // Energy-conserving diffuse albedo
     float3 viewDir             = normalize(-worldPosRelEye);        // Surface-to-camera direction
+    float3 reflectDir          = float3(0.0, 0.0, 0.0);
+    if (!useHalfVector)
+    {
+        float nDotV            = saturate(dot(worldNormal, viewDir));
+        reflectDir             = 2.0 * nDotV * worldNormal - viewDir; // View reflection vector R (matches DeferredUtil.fxh)
+    }
     float  specOOA             = 1.0 / (linearRoughness * linearRoughness); // Parabolic cosine fit slope 1 / alpha^2
     float  oneMinusSpecOOA     = 1.0 - specOOA;                     // Hoisted MAD bias for parabolic specular lobe
 
-    // Accumulate up to 8 chunk-local PointLights (diffuse + zero-Fresnel N.H specular irradiance)
+    // Accumulate up to 8 chunk-local PointLights (diffuse + zero-Fresnel N.H or R.L specular irradiance)
     float3 plDiffLight = float3(0, 0, 0);
     float3 plSpecLight = float3(0, 0, 0);
     int    lightCount  = min(8, NumPointLights);
@@ -974,17 +996,25 @@ float4 PS_TerrainPointLightMRT(VSOutputTerrainPointLight In, float2 vpos : VPOS)
             continue;                                               // Skip back-facing pixels
         }
 
-        float3 halfRaw    = plDir + viewDir;                                                // Unnormalized point-light halfway vector
-        float  halfLenSq  = max(dot(halfRaw, halfRaw), TERRAIN_PLIGHT_HALF_FADE_THRESHOLD); // Grazing guard & zero-div safety
-        float3 halfVec    = halfRaw * rsqrt(halfLenSq);                                     // Safe normalized half-vector H
-        float  dotNH      = saturate(dot(worldNormal, halfVec));                            // One-sided N.H cosine
-        float  plLobe     = saturate(dotNH * specOOA + oneMinusSpecOOA);                    // Parabolic N.H specular lobe
         float  plRem      = 1.0 - plDist;                           // Remaining normalized distance to outer boundary
         float  decay      = pow(plRem, 3.0) * (1.0 + 3.0 * plDist); // Asymmetric quartic Hermite: (1-d)^3 * (1+3d)
         float3 plAtten    = plColor * decay;                        // Distance-attenuated incident light color
 
         plDiffLight      += plAtten * plTilt;                       // Diffuse irradiance weighted by Lambert
-        plSpecLight      += plAtten * (plLobe * plLobe * plLobe);   // Cubic N.H tail matching EvaluateParabolicSunSpec
+        if (useHalfVector)
+        {
+            float3 halfRaw   = plDir + viewDir;                                                // Unnormalized point-light halfway vector
+            float  halfLenSq = max(dot(halfRaw, halfRaw), TERRAIN_PLIGHT_HALF_FADE_THRESHOLD); // Grazing guard & zero-div safety
+            float3 halfVec   = halfRaw * rsqrt(halfLenSq);                                     // Safe normalized half-vector H
+            float  dotNH     = saturate(dot(worldNormal, halfVec));                            // One-sided N.H cosine
+            float  plLobe    = saturate(dotNH * specOOA + oneMinusSpecOOA);                    // Parabolic N.H specular lobe
+            plSpecLight     += plAtten * (plLobe * plLobe * plLobe);                           // Cubic N.H tail matching EvaluateParabolicSunSpec
+        }
+        else
+        {
+            float  plLobe    = saturate(dot(reflectDir, plDir) * specOOA + oneMinusSpecOOA);   // Parabolic R.L specular lobe (matches DeferredUtil.fxh)
+            plSpecLight     += plAtten * (plLobe * plLobe);                                    // Squared R.L tail matching other objects
+        }
     }
 
     // Combine diffuse and specular contributions once outside the loop
@@ -997,10 +1027,11 @@ technique TerrainPointLightMRT
     pass P0
     {
         VertexShader     = compile vs_3_0 VS_TerrainPointLight();
-        PixelShader      = compile ps_3_0 PS_TerrainPointLightMRT();
+        PixelShader      = compile ps_3_0 PS_TerrainPointLightMRT(true);
         FillMode         = SOLID;
-        ZEnable          = false;
+        ZEnable          = true;
         ZWriteEnable     = false;
+        ZFunc            = 3;                                  // D3DCMP_EQUAL: exact foreground terrain surface only
         CullMode         = 2;
         AlphaTestEnable  = false;
         AlphaBlendEnable = true;
@@ -1008,13 +1039,40 @@ technique TerrainPointLightMRT
         DestBlend        = 2;
         ColorWriteEnable = 15;
         StencilEnable    = true;
-        StencilFunc      = Equal;
-        StencilPass      = Keep;
+        StencilFunc      = NotEqual;                           // Passes iff bit 2 == 0
+        StencilPass      = Replace;                            // Marks bit 2 = 1 (preserves bits 0..1, 3..7)
         StencilFail      = Keep;
         StencilZFail     = Keep;
-        StencilRef       = 0;
+        StencilRef       = 4;
         StencilMask      = 4;
-        StencilWriteMask = 0;
+        StencilWriteMask = 4;
+    }
+}
+
+technique TerrainPointLightOverlay
+{
+    pass P0
+    {
+        VertexShader     = compile vs_3_0 VS_TerrainPointLightOverlay();
+        PixelShader      = compile ps_3_0 PS_TerrainPointLightMRT(false);
+        FillMode         = SOLID;
+        ZEnable          = true;
+        ZWriteEnable     = false;
+        ZFunc            = 7;                                  // D3DCMP_GREATEREQUAL: Group B objects above terrain + 1-ULP safety net
+        CullMode         = 2;
+        AlphaTestEnable  = false;
+        AlphaBlendEnable = true;
+        SrcBlend         = 2;
+        DestBlend        = 2;
+        ColorWriteEnable = 15;
+        StencilEnable    = true;
+        StencilFunc      = NotEqual;                           // Passes iff bit 2 == 0 (skips Group A + already-lit terrain/cliff)
+        StencilPass      = Replace;                            // Marks bit 2 = 1 to prevent cliff-edge double-lighting
+        StencilFail      = Keep;
+        StencilZFail     = Keep;
+        StencilRef       = 4;
+        StencilMask      = 4;
+        StencilWriteMask = 4;
     }
 }
 
