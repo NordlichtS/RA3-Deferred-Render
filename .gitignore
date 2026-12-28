@@ -75,6 +75,7 @@ desktop.ini
 !ingame.scrapeo
 !compile_and_pack_big.py
 !HLSL/
+!MAX_PREVIEW/
 !tools/
 
 # 4. HLSL/: track ONLY active compilable .FX shaders and .FXH/.fxh headers
@@ -89,3 +90,10 @@ tools/*
 !tools/fxc.exe
 !tools/check_scrape.js
 !tools/validate_fxo_d3dx.py
+
+# 6. MAX_PREVIEW/: track ONLY 3ds Max preview .fx/.fxh shaders
+MAX_PREVIEW/*
+!MAX_PREVIEW/*.FX
+!MAX_PREVIEW/*.fx
+!MAX_PREVIEW/*.FXH
+!MAX_PREVIEW/*.fxh
