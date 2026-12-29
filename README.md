@@ -44,13 +44,13 @@ Requirements: Windows, Python 3.10 or newer, and d3dx9_35.dll from the DirectX E
 
 ### Known Issues
 
-- Hardware MSAA must remain disabled because it conflicts with the deferred G-Buffer pipeline.
-- Only high-quality Shader Model 3.0 techniques are implemented. Medium and low LOD techniques are omitted.
+- Hardware MSAA must remain disabled in the game settings because it might conflicts with the deferred G-Buffer pipeline. Will implenment FXAA later.
+- Only high-quality Shader Model 3.0 techniques are implemented. Medium and low LOD techniques are omitted. (you can simply uninstall the mod to get back to low quality, and this will NOT hinder multiplayer sync with installed players)
 - Particle, laser, VFX, lighting, roughness, shadow bias, bloom, and tone mapping values are still undergoing live visual and HDR balance tuning in game.
-- Severe vertex displacement distortion can occur on ocean waves when the camera moves very close to the water surface.
-- Shadow map rendering currently tests the L16 format, which may need to fall back to R16F or R32F on some drivers or hardware.
+- Vertex displacement distortion can occur on ocean waves when the camera moves very close to the water surface. Original game has this problem too and was more severe, this mod fixed as much as i can, but not yet completely solved this issue.
+- Shadow map rendering currently tests the L16 format, which may need to fall back to R16F or R32F on some older drivers or hardware.
 - The ambient occlusion channel in ObjectsPBR.FX is reserved and currently unused.
-- Only vanilla Red Alert 3 version 1.12 is targeted. Uprising-exclusive engine features are not supported.
+- Only vanilla Red Alert 3 version 1.12 is targeted. Uprising-exclusive engine features are not supported. However shaders from Uprising is implemented already.
 
 ### License and Attribution
 
