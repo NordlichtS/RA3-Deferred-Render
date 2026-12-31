@@ -404,20 +404,25 @@ float4 PS_PointLight_PBR(VSOutDeferredLight In, float2 vpos : VPOS) : COLOR
     float3 baseColorLinear = DecodeGBufferAlbedoLinear(rt0);
     float3 diffuseAlbedo   = baseColorLinear * (1.0 - metalness);          // Metallic diffuse energy conservation
     float3 baseColorHue    = (baseColorLinear * 63.0 + 1.0) / dot(float4(baseColorLinear, 1.0), float4(21.0, 21.0, 21.0, 1.0));
-    float3 specF0          = lerp(1, baseColorHue, metalness);             // Match DeferredSunAmbient specular hue tint
+    float3 faceOnPeak      = specPeak * lerp(1.0, baseColorHue, metalness);// Restore metal hue without changing face-on brightness
 
     // Per-pixel half-vector parabolic specular lobe matching DeferredSunAmbient.FX
-    float3 viewDir    = normalize(-worldPosRelEye);
-    float3 halfRaw    = plDir + viewDir;
-    float  halfLenSq  = max(dot(halfRaw, halfRaw), LOCAL_LIGHT_HALF_FADE_THRESHOLD);
-    float3 halfWayVec = halfRaw * rsqrt(halfLenSq);
-    float  dotNH      = saturate(dot(worldNormal, halfWayVec));
-    float  specOOA    = 1.0 / (linearRoughness * linearRoughness);
-    float  lobe       = saturate(dotNH * specOOA + (1.0 - specOOA));
-    float  specTerm   = pow(lobe, 3);
-    float3 plAtten    = In.LightColorLinear * EvaluateAsymmetricHermite(plDist);
+    float3 viewDir     = normalize(-worldPosRelEye);
+    float3 halfRaw     = plDir + viewDir;
+    float  halfLenSq   = max(dot(halfRaw, halfRaw), LOCAL_LIGHT_HALF_FADE_THRESHOLD);
+    float3 halfWayVec  = halfRaw * rsqrt(halfLenSq);
+    float  dotNH       = saturate(dot(worldNormal, halfWayVec));
+    float  dotVH       = saturate(dot(viewDir, halfWayVec));
+    float  invRough    = 1.0 / linearRoughness;
+    float  specOOA     = invRough * invRough;
+    float  lobe        = saturate(dotNH * specOOA + (1.0 - specOOA));
+    float  specTerm    = pow(lobe, 3);
+    float  plGrazing   = 1.0 - max(dotVH, linearRoughness);
+    float  whitePeak   = min(invRough, 16.0);
+    float3 fresnelPeak = lerp(faceOnPeak, max(faceOnPeak, whitePeak), pow(plGrazing, 3));
+    float3 plAtten     = In.LightColorLinear * EvaluateAsymmetricHermite(plDist);
 
-    return float4(plAtten * (diffuseAlbedo * dotNL + specTerm * specPeak * specF0), 0.0);
+    return float4(plAtten * dotNL * (diffuseAlbedo + specTerm * fresnelPeak), 0.0);
 }
 
 // WaterReflection orb PS: squares VS Fresnel for soft center-bright / rim-dark reflection glow

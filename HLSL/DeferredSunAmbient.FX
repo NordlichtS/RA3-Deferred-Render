@@ -24,10 +24,11 @@ DeferredSunAmbient.FX — LinearizeDepth, PBR/IBL Sun+Ambient Composite & Stenci
     Fresnel, and sun half-vector L+V; guarded ComputeReflectionCloudUV R.z & branch with
     DEFERRED_CLOUD_MIN_RZ; clamped EvaluateHorizonBlend sharpness >= 0.5; added ShadowMapSampler
     BorderColor 0xFFFFFFFF; replaced pow(x, 3) with explicit x * x * x.
-  * Clipped only MatID == COMMON_MATID_SKY so unexpected non-zero IDs shade instead of exposing sky;
-    gated shadowed sun-aligned accent-light darkening behind #ifdef SHADOW_DARKEN_ENV (reusing
-    sunSpecLobe, floor remains AmbientLightColor) and applied ground/BasicW3D-neutral exclusion to
-    both ENV_CUSTOM cubemap and dynamic reflection cloud paths independently.
+  * Unified RT1.r face-on specular peak decode ([0, 16] linear via 4x scale),
+    replaced terminatorMask with dotNL, fixed float3 sunF0 truncation via baseColorHue
+    face-on tint + dotVH grazing white boost capped at 16.0, and unified skybox
+    envF0 = baseColorLinear * metalness (no COMMON_MATID_COMMUNITY_PBR branch).
+  * Updated style multipliers: SUN_DIFFUSE=1.0, SUN_SPEC=2.4, IRRADIANCE=0.5, SKYBOX=1.0.
 - Planned:
   * Tune roughness/metalness/horizon blur constants after live in-game verification.
 - Caveats:
@@ -80,13 +81,14 @@ static const float DEFERRED_ENV_MIP_BIAS         = 8.0;                   // Log
 static const float DEFERRED_SHROUD_GRID_EDGE     = 1.0 / 16.0;            // Shroud grid line
 static const float DEFERRED_SHROUD_GRID_SIZE     = 30.0 * sqrt(2.0);      // Shroud grid size
 static const float DEFERRED_HDR_CLAMP_MAX        = 128.0;                  // Safe FP16 upper bound for HDR output
-static const float DEFERRED_SPEC_DECODE_CURVE    = 0.25;                   // 0 square, 1 cubic, 0.5 in between
+static const float DEFERRED_SPEC_DECODE_SCALE    = 4.0;                   // 4x sRGB decode scale for [0, 16] linear face-on peak
+static const float DEFERRED_SUN_WHITE_PEAK_MAX   = 16.0;                  // Grazing white peak cap matching [0, 16] RT1.r range
 
 // Lighting category style multipliers (applied before final summation)
 static const float DEFERRED_MULT_SUN_DIFFUSE     = 1.0;
-static const float DEFERRED_MULT_SUN_SPEC        = 1.6;
+static const float DEFERRED_MULT_SUN_SPEC        = 2.4;
 static const float DEFERRED_MULT_IRRADIANCE      = 0.5;
-static const float DEFERRED_MULT_SKYBOX          = 0.8;
+static const float DEFERRED_MULT_SKYBOX          = 1.0;
 static const float DEFERRED_SUN_HALF_FADE_THRESHOLD = 1.0 / 64.0;  // Soft grazing fade threshold on |L + V|^2 (theta_LV > ~172.8 deg)
 
 // ============================================================================
@@ -127,14 +129,15 @@ float TrilinearShadowPCF(sampler2D shadowSampler, float3 shadowUV, float4 sm4, f
     return lerp(bLR.x, bLR.y, fracUV.y);                                           // Interpolate vertically
 }
 
-// Evaluates parabolic sun specular lobe on per-pixel half-vector N·H (no Fresnel / NoL attenuation)
-float EvaluateParabolicSunSpec(float3 worldNormal, float3 viewDir, float3 sunDir, float invRoughness)
+// Evaluates parabolic sun specular lobe on per-pixel half-vector N·H and outputs V·H for grazing Fresnel
+float EvaluateParabolicSunSpec(float3 worldNormal, float3 viewDir, float3 sunDir, float invRoughness, out float outDotVH)
 {
     float3 halfRaw     = sunDir + viewDir;                                      // Unnormalized sun halfway vector
     float  halfLenSq   = dot(halfRaw, halfRaw);                                 // |L + V|^2 = 2 * (1 + L·V)
     halfLenSq = max(halfLenSq, DEFERRED_SUN_HALF_FADE_THRESHOLD) ;  // both G term and avoid zero divison 
     float3 halfWayVec  = halfRaw * rsqrt(halfLenSq);                     // Reuse halfLenSq; prevents IEEE-754 0*INF=NaN
     float  dotNH       = saturate(dot(worldNormal, halfWayVec));                   // One-sided half-vector cosine (never abs())
+    outDotVH           = saturate(dot(viewDir, halfWayVec));                       // Half-vector view cosine for sun grazing Fresnel
     float  specOOA     = invRoughness * invRoughness;           // Parabolic slope 1 / alpha^2 (matches GGX width at theta = alpha)
     float  lobe        = saturate(dotNH * specOOA + 1 - specOOA);
     return pow( lobe, 3);                          // Soft cubic tail (integer pow will become mult in compiler)
@@ -429,8 +432,8 @@ float4 PS_DeferredSunAmbient(VSOutput In) : COLOR
     // Decode linear base albedo, PBR material channels, and octahedron WorldNormal
     float3 srgb            = rt0.rgb * DEFERRED_UNORM_DECODE_GAIN;              // Rescale 2x UNORM8 RT0 with 255/256 alignment
     float3 baseColorLinear = srgb * srgb;                                       // Convert Gamma 2.0 albedo to linear [0, 4)
-    float  s               = rt1.r * DEFERRED_UNORM_DECODE_GAIN;                // Remap spec peak sRGB [0, 1] to [0, 2]
-    float  specPeak        = s * s * lerp(1, s, DEFERRED_SPEC_DECODE_CURVE);  // Linearize specular peak reflectance
+    float  s               = rt1.r * DEFERRED_SPEC_DECODE_SCALE;                // Remap 0.25x face-on spec sRGB [0, 1] to [0, 4]
+    float  specPeak        = s * s;                                             // Linear face-on specular peak [0, 16]
     float  metalness       = rt1.g ; // smoothstep(0, 1, rt1.g);                       // Smooth-shaped metalness mask [0, 1]
     float  linearRoughness = (rt1.b * 255 + 1) / 256.0;                     // Non-zero linear roughness in [1/256, 1.0]
     float  invRoughness    = 1.0 / linearRoughness;                             // Smoothness reciprocal reused for spec & horizon blur
@@ -448,9 +451,7 @@ float4 PS_DeferredSunAmbient(VSOutput In) : COLOR
     // Evaluate Sun shadow (TrilinearShadowPCF with ground MatID bias) and ground cloud shadow
     float3 sunDir         = DirectionalLight[0].Direction;                      // Unit vector toward primary sun
     float3 sunColor       = DirectionalLight[0].Color;                          // Primary directional light HDR color
-    float  rawNdotL       = dot(worldNormal, sunDir);                           // Signed Lambert cosine term
-    float  dotNL          = saturate(rawNdotL);                                 // Clamped Lambert cosine for diffuse
-    float  terminatorMask = (rawNdotL > 0) ? 1 : 0;                   // Hard terminator cutoff for specular (no Lambert attenuation)
+    float  dotNL          = saturate(dot(worldNormal, sunDir));                 // Clamped Lambert cosine for diffuse & sun spec
 
     bool   isGround       = ((matId == COMMON_MATID_TERRAIN) || (matId == COMMON_MATID_GROUND_OBJECT));
     float  shadowVis      = 1.0;
@@ -475,13 +476,16 @@ float4 PS_DeferredSunAmbient(VSOutput In) : COLOR
     float3 cloudSrgb    = tex2D(CloudTextureSampler, pixelCloudUV).rgb;         // Sample cloud attenuation map
     sunColor           *= cloudSrgb * cloudSrgb;                                // Convert cloud sample to linear (Gamma 2.0)
 
-    // Evaluate Direct Sun diffuse + parabolic specular (hard terminator cutoff, no sun Fresnel)
-    float3 diffuseAlbedo = baseColorLinear * (1.0 - metalness);                 // Dielectric diffuse albedo
-    float3 sunF0         = lerp(1, baseColorHue, metalness);// Direct specular tint (white dielectric, hue metal)
-    float  sunSpecLobe   = EvaluateParabolicSunSpec(worldNormal, viewDir, sunDir, invRoughness);
-    float  fresnel_sun   = sunF0 ;  // skip real fresnel function, pbr fresnel is BEFORE G BUFFER 
-    float3 sunDiffuse    = diffuseAlbedo * (sunColor * dotNL);                  // Direct sun diffuse contribution
-    float3 sunSpec       = sunSpecLobe * specPeak * fresnel_sun * terminatorMask * sunColor; 
+    // Evaluate Direct Sun diffuse + Fresnel-boosted parabolic specular (dotNL attenuation replaces hard terminatorMask)
+    float3 diffuseAlbedo  = baseColorLinear * (1.0 - metalness);                // Dielectric diffuse albedo
+    float  dotVH;
+    float  sunSpecLobe    = EvaluateParabolicSunSpec(worldNormal, viewDir, sunDir, invRoughness, dotVH);
+    float3 sunFaceOnPeak  = specPeak * lerp(1.0, baseColorHue, metalness);      // Restore metal hue without altering face-on brightness
+    float  sunGrazing     = 1.0 - max(dotVH, linearRoughness);                  // Roughness clamps grazing Fresnel boost
+    float  whitePeak      = min(invRoughness, DEFERRED_SUN_WHITE_PEAK_MAX);     // Pure-white grazing ceiling capped at 16.0
+    float3 sunFresnelPeak = lerp(sunFaceOnPeak, max(sunFaceOnPeak, whitePeak), pow(sunGrazing, 3));
+    float3 sunDiffuse     = diffuseAlbedo * (sunColor * dotNL);                 // Direct sun diffuse contribution (1.0x Lambert anchor)
+    float3 sunSpec        = sunSpecLobe * sunFresnelPeak * (sunColor * dotNL);  // Direct sun specular contribution
 
     // Evaluate procedural ambient diffuse irradiance from AccentLights + AmbientLightColor
     float3 irradiance     = EvaluateAccentLightAverage(worldNormal);
@@ -518,11 +522,10 @@ float4 PS_DeferredSunAmbient(VSOutput In) : COLOR
     }
 #endif // ENV_CUSTOM
 
-    float  grazing      = 1 - max(dotVN, linearRoughness) ; 
-    // Grazing term clamped by roughness, simulate G term
-    float3 envF0        = (matId == COMMON_MATID_COMMUNITY_PBR)? (baseColorLinear ): (baseColorHue ); // full metal f0
-    envF0 *= metalness ; // Environment Fresnel : zero dielectric base
-    float3 envFresnel   = lerp(envF0, 1, pow(grazing, 3)); 
+    float  grazing      = 1.0 - max(dotVN, linearRoughness);
+    // Grazing term clamped by roughness, simulates G term
+    float3 envF0        = baseColorLinear * metalness;                          // Skybox rule: dielectric F0=0, metal F0=live RT0 baseColorLinear
+    float3 envFresnel   = lerp(envF0, 1.0, pow(grazing, 3));
     // Schlick grazing approx (integer pow will become mult in compiler)
     float3 ambientSpec  = envColor * envFresnel;                                // Ambient specular contribution
 
@@ -587,6 +590,7 @@ technique LinearizeDepth
     {
         VertexShader     = compile vs_3_0 VS_LinearizeDepth();
         PixelShader      = compile ps_3_0 PS_LinearizeDepth();
+        FillMode         = SOLID;
         ZEnable          = false;
         ZWriteEnable     = false;
         CullMode         = None;
@@ -603,6 +607,7 @@ technique ClearStencilBit2
     {
         VertexShader     = compile vs_3_0 VS_ClearStencilBit2();
         PixelShader      = compile ps_3_0 PS_ClearStencilBit2();
+        FillMode         = SOLID;
         ZEnable          = false;
         ZWriteEnable     = false;
         CullMode         = None;

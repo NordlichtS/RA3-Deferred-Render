@@ -209,7 +209,7 @@ static const int COMMON_MATID_UNLIT           = 255;                // Unlit dir
 // Material category -> Software Stencil ID mapping
 static const int COMMON_MATID_TERRAIN         = COMMON_MATID_GROUND; // Terrain tiles (Terrain.FX)
 static const int COMMON_MATID_GROUND_OBJECT   = 2;                  // Ground-like objects (ObjectsRoads, ObjectsTerrain, ObjectsGenericLightmapReflection)
-static const int COMMON_MATID_COMMUNITY_PBR   = 3;                  // Community PBR materials (ObjectsPBR, full baseColorLinear envF0)
+static const int COMMON_MATID_COMMUNITY_PBR   = 3;                  // Reserved community PBR ID (no longer branches deferred lighting)
 static const int COMMON_MATID_BASIC_NEUTRAL   = 4;                  // Neutral BasicW3D props (BasicW3D, BasicW3DSupportHDR)
 static const int COMMON_MATID_OBJECT_NEUTRAL  = 5;                  // Neutral Objects/Buildings (Generic, NormalMapped, Lightmap)
 static const int COMMON_MATID_TREE            = 5;                  // Foliage & trees (Tree, TreeSway)

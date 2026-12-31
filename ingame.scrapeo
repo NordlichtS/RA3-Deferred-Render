@@ -5,7 +5,8 @@
 // - Completed: Added BasicW3D*/DefaultW3D* registrations & overrides,
 //   DeferredPropEmissivePass, TerrainTileRefl, Underwater DepthBuffer+renderfullquad,
 //   256+64 FP16 Bloom, LinearizeGBufferDepth, SkyShader (Default/WaterReflection),
-//   DeferredPointLightShader (StaticSort5 deferred volume & reflection orb).
+//   DeferredPointLightShader (StaticSort5 deferred volume & reflection orb),
+//   FXCutDepthShader (StaticSort_END Strategy 0 pit cut & water avoidance).
 // - Planned: Tune PBR/IBL Composite and future signed-format PostFX_Distortion refactor.
 // - Caveats: Every line MUST be < 256 bytes; use // comments only (no /* */);
 //   callproc does not save state; Particle/Laser must remain un-overridden.
@@ -160,6 +161,7 @@ var shader DeferredSunAmbientShader DeferredSunAmbient.fx
 // var shader DeferredDebugShader DeferredDebug.fx
 var shader SkyShader Sky.fx
 var shader DeferredPointLightShader FXdeferredpointlight.fx
+var shader FXCutDepthShader FXcutDepthBuffer.fx
 var shader DeferredUnderwaterShader DeferredUnderwater.fx
 var shader TerrainShader Terrain.fx
 var shader ObjGenericShader objectsgeneric.fx
@@ -167,6 +169,7 @@ var shader ObjAlliedShader objectsallied.fx
 var shader ObjSovietShader objectssoviet.fx
 var shader ObjJapanShader objectsjapan.fx
 var shader ObjPBRShader objectspbr.fx
+var shader ObjPBRMirageShader ObjectsPBR_Mirage.fx
 var shader ObjNoTextureShader objectsnotexture.fx
 var shader ObjAlliedTreadShader objectsalliedtread.fx
 var shader ObjLightmapShader objectsgenericlightmap.fx
@@ -182,6 +185,7 @@ var shader BldgSovietShader buildingssoviet.fx
 var shader BldgJapanShader buildingsjapan.fx
 var shader BldgDmgFillShader buildingsgenericdamagefill.fx
 var shader BldgJapanBuildupShader buildingsjapanbuildup.fx
+var shader BldgCelestialBuildupShader BuildingsCelestialBuildUp.fx
 var shader ObjFrozenShader objectsfrozen.fx
 var shader ObjFactionFrozenShader objectsfactionfrozen.fx
 var shader BldgGenericFrozenShader buildingsgenericfrozen.fx
@@ -248,6 +252,8 @@ proc renderShadowCasters
 	if DebugToggle BaselineRendering.IsEnabled
 		renderProps
 	endif
+
+	renderbin StaticSort_END
 
 	beginevent RenderCasters_Units
 		callproc renderBinsUnit
@@ -392,7 +398,7 @@ proc PostEffectLookupTable
 
 			setshader PostEffectLookupTableShader ResolveOnlyBloom
 			renderfullquad
-		elif WW3D IsUsingFrameRenderTarget
+		else
 			callproc copyFrameBufferToTexture
 
 			setdepth DepthBuffer
@@ -816,6 +822,7 @@ proc setDeferredGBufferOverrides
 	setshaderoverride ObjSovietShader GBuffer
 	setshaderoverride ObjJapanShader GBuffer
 	setshaderoverride ObjPBRShader GBuffer
+	setshaderoverride ObjPBRMirageShader GBuffer
 	setshaderoverride ObjNoTextureShader GBuffer
 	setshaderoverride ObjAlliedTreadShader GBuffer
 	setshaderoverride ObjLightmapShader GBuffer
@@ -831,6 +838,7 @@ proc setDeferredGBufferOverrides
 	setshaderoverride BldgJapanShader GBuffer
 	setshaderoverride BldgDmgFillShader GBuffer
 	setshaderoverride BldgJapanBuildupShader GBuffer
+	setshaderoverride BldgCelestialBuildupShader GBuffer
 	setshaderoverride ObjFrozenShader GBuffer
 	setshaderoverride ObjFactionFrozenShader GBuffer
 	setshaderoverride BldgGenericFrozenShader GBuffer
@@ -854,6 +862,7 @@ proc clearDeferredGBufferOverrides
 	clearshaderoverride ObjSovietShader
 	clearshaderoverride ObjJapanShader
 	clearshaderoverride ObjPBRShader
+	clearshaderoverride ObjPBRMirageShader
 	clearshaderoverride ObjNoTextureShader
 	clearshaderoverride ObjAlliedTreadShader
 	clearshaderoverride ObjLightmapShader
@@ -869,6 +878,7 @@ proc clearDeferredGBufferOverrides
 	clearshaderoverride BldgJapanShader
 	clearshaderoverride BldgDmgFillShader
 	clearshaderoverride BldgJapanBuildupShader
+	clearshaderoverride BldgCelestialBuildupShader
 	clearshaderoverride ObjFrozenShader
 	clearshaderoverride ObjFactionFrozenShader
 	clearshaderoverride BldgGenericFrozenShader
@@ -892,6 +902,7 @@ proc setDeferredLightPassOverrides
 	setshaderoverride ObjSovietShader LightPass
 	setshaderoverride ObjJapanShader LightPass
 	setshaderoverride ObjPBRShader LightPass
+	setshaderoverride ObjPBRMirageShader LightPass
 	setshaderoverride ObjNoTextureShader LightPass
 	setshaderoverride ObjAlliedTreadShader LightPass
 	setshaderoverride ObjLightmapShader LightPass
@@ -907,6 +918,7 @@ proc setDeferredLightPassOverrides
 	setshaderoverride BldgJapanShader LightPass
 	setshaderoverride BldgDmgFillShader LightPass
 	setshaderoverride BldgJapanBuildupShader LightPass
+	setshaderoverride BldgCelestialBuildupShader LightPass
 	setshaderoverride ObjFrozenShader LightPass
 	setshaderoverride ObjFactionFrozenShader LightPass
 	setshaderoverride BldgGenericFrozenShader LightPass
@@ -930,6 +942,7 @@ proc clearDeferredLightPassOverrides
 	clearshaderoverride ObjSovietShader
 	clearshaderoverride ObjJapanShader
 	clearshaderoverride ObjPBRShader
+	clearshaderoverride ObjPBRMirageShader
 	clearshaderoverride ObjNoTextureShader
 	clearshaderoverride ObjAlliedTreadShader
 	clearshaderoverride ObjLightmapShader
@@ -945,6 +958,7 @@ proc clearDeferredLightPassOverrides
 	clearshaderoverride BldgJapanShader
 	clearshaderoverride BldgDmgFillShader
 	clearshaderoverride BldgJapanBuildupShader
+	clearshaderoverride BldgCelestialBuildupShader
 	clearshaderoverride ObjFrozenShader
 	clearshaderoverride ObjFactionFrozenShader
 	clearshaderoverride BldgGenericFrozenShader
@@ -969,6 +983,7 @@ proc setDeferredPropEmissiveOverrides
 	setshaderoverride ObjSovietShader PropEmissive
 	setshaderoverride ObjJapanShader PropEmissive
 	setshaderoverride ObjPBRShader PropEmissive
+	setshaderoverride ObjPBRMirageShader PropEmissive
 	setshaderoverride ObjNoTextureShader PropEmissive
 	setshaderoverride ObjAlliedTreadShader PropEmissive
 	setshaderoverride ObjLightmapShader PropEmissive
@@ -984,6 +999,7 @@ proc setDeferredPropEmissiveOverrides
 	setshaderoverride BldgJapanShader PropEmissive
 	setshaderoverride BldgDmgFillShader PropEmissive
 	setshaderoverride BldgJapanBuildupShader PropEmissive
+	setshaderoverride BldgCelestialBuildupShader PropEmissive
 	setshaderoverride ObjFrozenShader PropEmissive
 	setshaderoverride ObjFactionFrozenShader PropEmissive
 	setshaderoverride BldgGenericFrozenShader PropEmissive
@@ -1007,6 +1023,7 @@ proc clearDeferredPropEmissiveOverrides
 	clearshaderoverride ObjSovietShader
 	clearshaderoverride ObjJapanShader
 	clearshaderoverride ObjPBRShader
+	clearshaderoverride ObjPBRMirageShader
 	clearshaderoverride ObjNoTextureShader
 	clearshaderoverride ObjAlliedTreadShader
 	clearshaderoverride ObjLightmapShader
@@ -1022,6 +1039,7 @@ proc clearDeferredPropEmissiveOverrides
 	clearshaderoverride BldgJapanShader
 	clearshaderoverride BldgDmgFillShader
 	clearshaderoverride BldgJapanBuildupShader
+	clearshaderoverride BldgCelestialBuildupShader
 	clearshaderoverride ObjFrozenShader
 	clearshaderoverride ObjFactionFrozenShader
 	clearshaderoverride BldgGenericFrozenShader
@@ -1037,6 +1055,19 @@ proc clearDeferredPropEmissiveOverrides
 	clearshaderoverride BasicW3DHDRShader
 	clearshaderoverride DefaultW3DShader
 	clearshaderoverride DefaultW3DNoFogShader
+endproc
+
+// Strategy 0 pit water-avoidance stencil helpers (transient bit 2 on StaticSort_END)
+proc markPitWaterAvoidStencil
+	setshaderoverride FXCutDepthShader MarkStencil
+	renderbin StaticSort_END
+	clearshaderoverride FXCutDepthShader
+endproc
+
+proc clearPitWaterAvoidStencil
+	setshaderoverride FXCutDepthShader ClearStencil
+	renderbin StaticSort_END
+	clearshaderoverride FXCutDepthShader
 endproc
 
 // Deferred procs placed after ShadowMapTexture & DepthLutTexture declarations (avoids SCRAPE forward-ref NULL)
@@ -1081,6 +1112,28 @@ proc renderDeferredGBufferAndSunAmbient
 	renderbin TerrainLikeGroundObject
 	renderbin Bridge
 	renderProps
+
+	// Strategy 0 pit cut (StaticSort_END): unbind RT1..3 for stencil-only passes so ColorWriteEnable1..3 stay 15
+	beginevent PitCutGBufferPass
+	settarget 1 NULL
+	settarget 2 NULL
+	settarget 3 NULL
+	callproc markPitWaterAvoidStencil
+	settarget 1 RA3DR_GBuffer1
+	settarget 2 RA3DR_GBuffer2
+	settarget 3 RA3DR_GBuffer3
+	setshaderoverride FXCutDepthShader CutBackGBuffer
+	renderbin StaticSort_END
+	clearshaderoverride FXCutDepthShader
+	settarget 1 NULL
+	settarget 2 NULL
+	settarget 3 NULL
+	callproc clearPitWaterAvoidStencil
+	settarget 1 RA3DR_GBuffer1
+	settarget 2 RA3DR_GBuffer2
+	settarget 3 RA3DR_GBuffer3
+	endevent PitCutGBufferPass
+
 	renderUnits
 	renderbin Solid
 	renderStructures
@@ -1132,23 +1185,23 @@ proc renderDeferredGBufferAndSunAmbient
 endproc
 
 proc renderUnderwaterFirstPass
-	if DebugToggle RenderUnderwater.IsEnabled
-		settexture Water DepthLutTexture DepthLutTexture
-		settexture Water CausticsTexture CausticsTexture
-		if Water IsReflectionVisible
-			beginevent RenderUnderwaterFirst
-			callproc setFrameDepthBuffer
-			callproc setFrameRenderTarget
-			setcamera Viewer
-			setshader DeferredUnderwaterShader TintHalf
+	settexture Water DepthLutTexture DepthLutTexture
+	settexture Water CausticsTexture CausticsTexture
+	if Water IsReflectionVisible
+		beginevent RenderUnderwaterFirst
+		callproc setFrameDepthBuffer
+		callproc setFrameRenderTarget
+		setcamera Viewer
+		callproc markPitWaterAvoidStencil
+		setshader DeferredUnderwaterShader TintHalf
+		renderfullquad
+		if DebugToggle RenderCaustics.IsEnabled
+			settexture Deferred GBuffer2 RA3DR_GBuffer2
+			setshader DeferredUnderwaterShader Caustics
 			renderfullquad
-			if DebugToggle RenderCaustics.IsEnabled
-				settexture Deferred GBuffer2 RA3DR_GBuffer2
-				setshader DeferredUnderwaterShader Caustics
-				renderfullquad
-			endif
-			endevent RenderUnderwaterFirst
 		endif
+		callproc clearPitWaterAvoidStencil
+		endevent RenderUnderwaterFirst
 	endif
 endproc
 
@@ -1216,16 +1269,14 @@ proc renderDeferredLocalLights
 endproc
 
 proc renderUnderwaterSecondPass
-	if DebugToggle RenderUnderwater.IsEnabled
-		if Water IsReflectionVisible
-			beginevent RenderUnderwaterSecond
-			callproc setFrameDepthBuffer
-			callproc setFrameRenderTarget
-			setcamera Viewer
-			setshader DeferredUnderwaterShader TintHalf
-			renderfullquad
-			endevent RenderUnderwaterSecond
-		endif
+	if Water IsReflectionVisible
+		beginevent RenderUnderwaterSecond
+		callproc setFrameDepthBuffer
+		callproc setFrameRenderTarget
+		setcamera Viewer
+		setshader DeferredUnderwaterShader TintHalf
+		renderfullquad
+		endevent RenderUnderwaterSecond
 	endif
 endproc
 
@@ -1367,15 +1418,21 @@ proc InGame
 
 	callproc renderDeferredGBufferAndSunAmbient
 
-	callproc renderUnderwaterFirstPass
+	if DebugToggle RenderUnderwater.IsEnabled
+		callproc renderUnderwaterFirstPass
+	endif
 	callproc renderDeferredLocalLights
-	callproc renderUnderwaterSecondPass
 
-	// Restore main targets & DepthBuffer for Underwater particles, Water & Forward translucents
+	// Restore main targets & DepthBuffer, then guard UnderwaterSecond & Water with pit bit 2
 	callproc setFrameRenderTarget
 	callproc setFrameDepthBuffer
 	setcamera Viewer
 	visibleobjects Frame
+	callproc markPitWaterAvoidStencil
+
+	if DebugToggle RenderUnderwater.IsEnabled
+		callproc renderUnderwaterSecondPass
+	endif
 
 	setbool Deferred ParticleShadowEnabled false
 	if DebugToggle RenderUnderwater.IsEnabled
@@ -1387,6 +1444,8 @@ proc InGame
 
 	// Zero-refraction pipeline: skip updateWaterRefraction; Ocean.FX blends ONE/ONE directly
 	renderWater
+
+	callproc clearPitWaterAvoidStencil
 	
 	renderDecals
 	
@@ -1428,5 +1487,75 @@ proc InGame
 	
 	renderDebugDisplays
 	
+	endevent UpdateFrameBuffer
+endproc
+
+proc Editor
+	setbool WW3D IsAntiAliasingEnabled false
+	callproc initCustomTextures
+	setbool Deferred IsEnabled true
+	setbool Deferred IsReflectionPass false
+
+	callproc updateFrameRenderTargetToUse
+
+	callproc updateShadowTexture
+	callproc SetupPbrEnvironmentTexture
+	callproc updateWaterReflection
+	// Skip updateOceanDisplacement (vanilla Editor diff 1), but bind static ripple normal map for Ocean.FX
+	settexture Water StaticDisplacementTexture StaticOceanDisplacementTexture
+
+	beginevent UpdateFrameBuffer
+
+	// 4-MRT G-Buffer + LinearizeDepth + DeferredSunAmbient + SkyShader Default (skybox background)
+	callproc renderDeferredGBufferAndSunAmbient
+
+	callproc renderUnderwaterFirstPass
+	callproc renderDeferredLocalLights
+
+	// Restore main targets & DepthBuffer, then guard UnderwaterSecond & Water with pit bit 2
+	callproc setFrameRenderTarget
+	callproc setFrameDepthBuffer
+	setcamera Viewer
+	visibleobjects Frame
+	callproc markPitWaterAvoidStencil
+
+	callproc renderUnderwaterSecondPass
+
+	setbool Particle ReallyRenderSoftParticles true
+	setbool Deferred ParticleShadowEnabled false
+	beginevent RenderUnderwaterParticles
+		renderbin Underwater
+		renderbin Underwater 1
+	endevent RenderUnderwaterParticles
+
+	// Zero-refraction pipeline: Ocean.FX blends ONE/ONE directly
+	renderWater
+
+	callproc clearPitWaterAvoidStencil
+
+	renderDecals
+
+	renderbin Transparent
+
+	callproc renderOutlines
+
+	callproc renderBinsStaticSort
+
+	renderTerrainUI
+	renderConnectionLines
+	renderRain
+
+	callproc PostEffectBloom
+	callproc PostEffectLookupTable
+
+	// Draw editor overlays after PostFX so gizmos/grid/brushes are not bloomed or LUT-shifted while keeping depth test
+	settarget 0 FrameBuffer
+	setdepth DepthBuffer
+	setcamera Viewer
+	visibleobjects Frame
+
+	renderTileFeedback
+	renderEditorObjects
+
 	endevent UpdateFrameBuffer
 endproc

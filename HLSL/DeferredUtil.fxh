@@ -26,11 +26,15 @@ DeferredUtil.fxh — Shared Pure Math, G-Buffer Packing & Optional PointLight[8]
 // ============================================================================
 
 static const float GBUFFER_RT0_ALBEDO_DECODE_SCALE = 2.0 * 255.0 / 256.0; // UNORM-aligned 2x sRGB decode scale (128/255 -> 1.0)
-static const float OBJ_FACTION_MASK_THRESHOLD    = 0.0625;           // Dyadic 1/16 DXT noise floor for SpecMap.b faction mask
-static const float OBJ_FACTION_COLOR_BOOST       = 1.2;              // Faction tint boost factor in Gamma 2.0 sRGB albedo
-static const float OBJ_BUMP_SCALE                = 2.0;              // Tangent-space XY normal map scale (implicit Z = 1.0)
-static const float OBJ_PLIGHT_HDR_MAX            = 256.0;             // Safe FP16 upper bound for LightPass / forward fallback
-static const float DEFERRED_OCT_EPSILON          = 1.0 / 65536.0;    // Dyadic 2^-16 guard against zero L1-norm division
+static const float GBUFFER_SPEC_ENCODE_SCALE       = 0.25;                // 1/4 sRGB encode scale for [0, 16] linear specPeak
+static const float GBUFFER_SPEC_DECODE_SCALE       = 4.0;                 // 4x sRGB decode scale for [0, 16] linear specPeak
+static const float GBUFFER_DIELECTRIC_F0_SRGB      = 0.5;                 // Smooth non-metal face-on F0 sRGB (linear 0.25)
+static const float GBUFFER_SPEC_MIN_PERCEPTUAL_R   = 0.25;                // Perceptual roughness clamp (caps white linear peak at 16.0)
+static const float OBJ_FACTION_MASK_THRESHOLD      = 0.0625;              // Dyadic 1/16 DXT noise floor for SpecMap.b faction mask
+static const float OBJ_FACTION_COLOR_BOOST         = 1.2;                 // Faction tint boost factor in Gamma 2.0 sRGB albedo
+static const float OBJ_BUMP_SCALE                  = 2.0;                 // Tangent-space XY normal map scale (implicit Z = 1.0)
+static const float OBJ_PLIGHT_HDR_MAX              = 256.0;               // Safe FP16 upper bound for LightPass / forward fallback
+static const float DEFERRED_OCT_EPSILON            = 1.0 / 65536.0;       // Dyadic 2^-16 guard against zero L1-norm division
 
 // ============================================================================
 // Pure Math, Normal Encoding & Ordered Bayer Dither Helpers
@@ -174,7 +178,7 @@ float3 DecodeGBufferAlbedoLinear(float4 rt0)
     return srgb * srgb;                                              // Convert Gamma 2.0 sRGB to linear [0, ~4]
 }
 
-// Decodes PBR material properties directly from G-Buffer RT1 (RT1.b stores linearRoughness)
+// Decodes PBR material properties directly from G-Buffer RT1 (RT1.r in [0, 16] linear, RT1.b stores linearRoughness)
 void DecodeGBufferMaterial(
     float4    rt1,
     out float specPeak,
@@ -182,10 +186,33 @@ void DecodeGBufferMaterial(
     out float linearRoughness
 )
 {
-    float s         = rt1.r * 2.0;                   // Remap 0.5-scaled specularity sRGB [0, 1] to [0, 2]
-    specPeak        = s * s;                         // Convert Gamma 2.0 specularity to linear specular peak [0, 4]
-    metalness       = rt1.g;                         // Direct UNORM metalness [0, 1]
-    linearRoughness = (rt1.b * 255.0 + 1.0) / 256.0; // Non-zero linear roughness in [1/256, 1.0]
+    float s         = rt1.r * GBUFFER_SPEC_DECODE_SCALE; // Remap 0.25-scaled face-on specularity sRGB [0, 1] to [0, 4]
+    specPeak        = s * s;                             // Convert Gamma 2.0 specularity to linear face-on peak [0, 16]
+    metalness       = rt1.g;                             // Direct UNORM metalness [0, 1]
+    linearRoughness = (rt1.b * 255.0 + 1.0) / 256.0;     // Non-zero linear roughness in [1/256, 1.0]
+}
+
+// Analytic inverse perceptual roughness from [0, 1] sRGB specular input (S=0 -> p=1.0, S=1 -> p=0.25)
+float BackDerivePerceptualRoughness(float specSrgb)
+{
+    return 1.0 / (1.0 + 3.0 * saturate(specSrgb));
+}
+
+// Encodes face-on sRGB specular peak into RT1.r (0.25x scale -> [0, 16] linear peak on decode)
+float ComputeGBufferSpecularity(
+    float3 baseSrgb,
+    float  metalness,
+    float  perceptualRoughness,
+    float  kSpecStyleSrgb
+)
+{
+    float clampedP         = max(saturate(perceptualRoughness), GBUFFER_SPEC_MIN_PERCEPTUAL_R); // Cap white peak at 16.0
+    float smoothness       = 1.0 - saturate(perceptualRoughness);                               // 0 at max roughness -> pure Lambert
+    float dielectricF0Srgb = GBUFFER_DIELECTRIC_F0_SRGB * smoothness;                           // Non-metal F0: 0.5 sRGB -> 0.0
+    float metalLumaSrgb    = saturate(dot(baseSrgb, COMMON_LUMA_WEIGHT));                       // Metal F0: base color sRGB luma
+    float f0Srgb           = lerp(dielectricF0Srgb, metalLumaSrgb, saturate(metalness));        // Unified face-on F0 sRGB
+    float lobePeakSrgb     = 1.0 / clampedP;                                                    // Linear lobe peak = 1 / p^2
+    return saturate(lobePeakSrgb * f0Srgb * kSpecStyleSrgb * GBUFFER_SPEC_ENCODE_SCALE);
 }
 
 // Evaluates simplified forward diffuse irradiance: sun full-Lambert + 2 accent half-Lambert average + AmbientLightColor
