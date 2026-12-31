@@ -63,11 +63,15 @@ static const float  OBJ_FACTION_MASK_THRESHOLD       = 0.0625;                  
 static const float  OBJ_FACTION_COLOR_BOOST          = 1.2;                      // Faction tint boost in Gamma 2.0 sRGB
 static const float  OBJ_BUMP_SCALE                   = 2.0;                      // Objects/Buildings normal XY scale (implicit Z=1)
 static const float  DEFERRED_HORIZON_BLUR_SCALE      = 1.0;                      // Procedural horizon transition scale
-static const float  DEFERRED_SPEC_DECODE_CURVE       = 0.25;                     // Sun spec decode blend: lerp(1, s, 0.25)
-static const float  DEFERRED_MULT_SUN_DIFFUSE        = 1.0;                      // Direct sun diffuse multiplier
-static const float  DEFERRED_MULT_SUN_SPEC           = 1.6;                      // Direct sun specular multiplier
+static const float  DEFERRED_SPEC_ENCODE_SCALE       = 0.25;                     // 0.25x sRGB encode for [0, 16] linear peak
+static const float  DEFERRED_SPEC_DECODE_SCALE       = 4.0;                      // 4x sRGB decode for [0, 16] linear peak
+static const float  DEFERRED_DIELECTRIC_F0_SRGB      = 0.5;                      // Smooth non-metal face-on F0 sRGB (linear 0.25)
+static const float  DEFERRED_SPEC_MIN_PERCEPTUAL_R   = 0.25;                     // Perceptual roughness clamp (white peak <= 16.0)
+static const float  DEFERRED_SUN_WHITE_PEAK_MAX      = 16.0;                     // Grazing white ceiling matching RT1.r range
+static const float  DEFERRED_MULT_SUN_DIFFUSE        = 1.0;                      // Direct sun diffuse multiplier (1.0x Lambert anchor)
+static const float  DEFERRED_MULT_SUN_SPEC           = 2.4;                      // Direct sun specular multiplier
 static const float  DEFERRED_MULT_IRRADIANCE         = 0.5;                      // Ambient diffuse multiplier
-static const float  DEFERRED_MULT_SKYBOX             = 0.8;                      // Procedural skybox reflection multiplier
+static const float  DEFERRED_MULT_SKYBOX             = 1.0;                      // Procedural skybox reflection multiplier
 static const float  DEFERRED_SUN_HALF_FADE_THRESHOLD = 1.0 / 64.0;               // Grazing |L+V|^2 clamp matching DeferredSunAmbient.FX
 static const float  DEFERRED_HDR_CLAMP_MAX           = 128.0;                    // Safe FP16 upper bound for linear HDR output
 
@@ -246,13 +250,37 @@ float3 ApplyPreviewOutputTransform(float3 linearColor)
 
 #ifndef MAX_PREVIEW_NO_SCENE_LIGHTS
 
-// Parabolic sun specular lobe on explicit half-vector N·H (Ref: DeferredSunAmbient.FX)
-float EvaluateParabolicSunSpec(float3 worldNormal, float3 viewDir, float3 sunDir, float invRoughness)
+// Analytic inverse perceptual roughness from [0, 1] sRGB specular input (Ref: DeferredUtil.fxh)
+float BackDerivePerceptualRoughness(float specSrgb)
+{
+    return 1.0 / (1.0 + 3.0 * saturate(specSrgb));
+}
+
+// Encodes face-on sRGB specular peak into RT1.r [0, 16] linear range (Ref: DeferredUtil.fxh)
+float ComputePreviewSpecularity(
+    float3 baseSrgb,
+    float  metalness,
+    float  perceptualRoughness,
+    float  kSpecStyleSrgb
+)
+{
+    float clampedP         = max(saturate(perceptualRoughness), DEFERRED_SPEC_MIN_PERCEPTUAL_R);
+    float smoothness       = 1.0 - saturate(perceptualRoughness);
+    float dielectricF0Srgb = DEFERRED_DIELECTRIC_F0_SRGB * smoothness;
+    float metalLumaSrgb    = saturate(dot(baseSrgb, COMMON_LUMA_WEIGHT));
+    float f0Srgb           = lerp(dielectricF0Srgb, metalLumaSrgb, saturate(metalness));
+    float lobePeakSrgb     = 1.0 / clampedP;
+    return saturate(lobePeakSrgb * f0Srgb * kSpecStyleSrgb * DEFERRED_SPEC_ENCODE_SCALE);
+}
+
+// Parabolic sun specular lobe on explicit half-vector N·H + V·H output (Ref: DeferredSunAmbient.FX)
+float EvaluateParabolicSunSpec(float3 worldNormal, float3 viewDir, float3 sunDir, float invRoughness, out float outDotVH)
 {
     float3 halfRaw    = sunDir + viewDir;
     float  halfLenSq  = max(dot(halfRaw, halfRaw), DEFERRED_SUN_HALF_FADE_THRESHOLD);
     float3 halfWayVec = halfRaw * rsqrt(halfLenSq);
     float  dotNH      = saturate(dot(worldNormal, halfWayVec));
+    outDotVH          = saturate(dot(viewDir, halfWayVec));
     float  specOOA    = invRoughness * invRoughness;
     float  lobe       = saturate(dotNH * specOOA + (1.0 - specOOA));
     return (lobe * lobe * lobe);
@@ -297,11 +325,10 @@ float3 EvaluateDeferredLikeLighting(
     bool   isCommunityPBR
 )
 {
-    // Mirror G-Buffer RT1 UNORM clamping & decoding
+    // Mirror G-Buffer RT1 UNORM clamping & decoding ([0, 16] linear face-on peak)
     float  rt1R         = saturate(specularity);
-    float  s            = rt1R * 2.0;
-    float  sunSpecPeak  = s * s * lerp(1.0, s, DEFERRED_SPEC_DECODE_CURVE);
-    float  plSpecPeak   = s * s;
+    float  s            = rt1R * DEFERRED_SPEC_DECODE_SCALE;
+    float  specPeak     = s * s;
     float  m            = saturate(metalness);
     float  alpha        = max(saturate(linearRoughness), 1.0 / 256.0);
     float  invRoughness = 1.0 / alpha;
@@ -314,15 +341,18 @@ float3 EvaluateDeferredLikeLighting(
     float  dotVN      = saturate(dot(worldNormal, viewDir));
     float3 reflectDir = reflect(-viewDir, worldNormal);
 
-    // Direct sun diffuse + parabolic N·H specular
+    // Direct sun diffuse + Fresnel-boosted parabolic N·H specular (Ref: DeferredSunAmbient.FX)
     float3 sunDir         = SafeNormalize(PV_SunlightDirection, float3(0.0, 0.0, 1.0));
-    float  rawNdotL       = dot(worldNormal, sunDir);
-    float  dotNL          = saturate(rawNdotL);
-    float  terminatorMask = (rawNdotL > 0.0) ? (1.0) : (0.0);
-    float3 sunF0          = lerp(float3(1.0, 1.0, 1.0), baseColorHue, m);
-    float  sunSpecLobe    = EvaluateParabolicSunSpec(worldNormal, viewDir, sunDir, invRoughness);
+    float  dotNL          = saturate(dot(worldNormal, sunDir));
+    float  dotVH;
+    float  sunSpecLobe    = EvaluateParabolicSunSpec(worldNormal, viewDir, sunDir, invRoughness, dotVH);
+    float3 sunFaceOnPeak  = specPeak * lerp(float3(1.0, 1.0, 1.0), baseColorHue, m);
+    float  sunGrazing     = 1.0 - max(dotVH, alpha);
+    float  sunGrazing3    = sunGrazing * sunGrazing * sunGrazing;
+    float  whitePeak      = min(invRoughness, DEFERRED_SUN_WHITE_PEAK_MAX);
+    float3 sunFresnelPeak = lerp(sunFaceOnPeak, max(sunFaceOnPeak, whitePeak), sunGrazing3);
     float3 sunDiffuse     = diffuseAlbedo * (PV_SunlightColor * dotNL);
-    float3 sunSpec        = sunSpecLobe * sunSpecPeak * sunF0 * terminatorMask * PV_SunlightColor;
+    float3 sunSpec        = sunSpecLobe * sunFresnelPeak * (PV_SunlightColor * dotNL);
 
     // Unified ambient diffuse & procedural skybox reflection (Ref: FXFXH unified ambient + DeferredSunAmbient.FX)
     float3 irradiance     = PV_AmbientLightColor + PV_AccentLightColor * (worldNormal.z * 0.5 + 0.5);
@@ -332,17 +362,16 @@ float3 EvaluateDeferredLikeLighting(
     float  horizonMix     = smoothstep(0.0, 1.0, horizonSharp * 0.5 + 0.5);
     float3 envColor       = lerp(PV_AmbientLightColor, upperSky, horizonMix);
 
-    // Grazing Fresnel (zero dielectric envF0; Community PBR uses full baseColorLinear)
+    // Grazing Fresnel (unified skybox rule: dielectric F0=0, metal F0=baseColorLinear)
     float  grazing     = 1.0 - max(dotVN, alpha);
     float  grazing3    = grazing * grazing * grazing;
-    float3 envBaseF0   = (isCommunityPBR) ? (baseColorLinear) : (baseColorHue);
-    float3 envF0       = envBaseF0 * m;
+    float3 envF0       = baseColorLinear * m;
     float3 envFresnel  = lerp(envF0, float3(1.0, 1.0, 1.0), grazing3);
     float3 ambientSpec = envColor * envFresnel;
 
     // Single interactive preview point light
     float  specOOA     = invRoughness * invRoughness;
-    float3 pointLight  = EvaluatePreviewPointLight(diffuseAlbedo, plSpecPeak, worldNormal, reflectDir, specOOA, worldPos);
+    float3 pointLight  = EvaluatePreviewPointLight(diffuseAlbedo, specPeak, worldNormal, reflectDir, specOOA, worldPos);
 
     float3 totalLight = sunDiffuse     * DEFERRED_MULT_SUN_DIFFUSE
                       + sunSpec        * DEFERRED_MULT_SUN_SPEC

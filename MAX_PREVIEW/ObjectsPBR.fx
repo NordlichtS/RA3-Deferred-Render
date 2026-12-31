@@ -19,9 +19,6 @@ ObjectsPBR.fx — 3ds Max 9 & 2023 Forward Preview for Community Standard PBR Ob
 
 #include "MaxPreviewCommon.fxh"
 
-static const float PBR_SPEC_PEAK_SRGB_SCALE = 0.35; // Ref: ObjectsPBR.FX parabolic lobe hemisphere integral
-static const float PBR_DIELECTRIC_F0_SRGB   = 0.5;  // Ref: ObjectsPBR.FX smooth dielectric sRGB F0
-
 // ============================================================================
 // Exportable Material Parameters (exact match to ObjectsPBR.FX)
 // ============================================================================
@@ -183,14 +180,11 @@ float4 PS_ObjPBRPreview(VSOutputObjPBR i, float2 vpos : VPOS) : COLOR
     float3 worldNormal = ComputePreviewWorldNormal(nrm, i.WorldN, i.WorldT, i.WorldB, BumpScale);
     float3 viewDir     = SafeNormalize(GetPreviewEyePos() - i.WorldPos, float3(0.0, 0.0, 1.0));
 
-    // Exact ObjectsPBR.FX roughness & reverse-derived specularity calculation
+    // Exact ObjectsPBR.FX roughness & unified [0, 16] face-on specularity calculation
     float perceptualRoughness = lerp(1.0, MinRoughness, spm.r);
     float linearRoughness     = max(perceptualRoughness * perceptualRoughness, 1.0 / 256.0);
     float metalness           = spm.g;
-    float baseSpecSrgb        = PBR_SPEC_PEAK_SRGB_SCALE / linearRoughness;
-    float dielectricF0        = PBR_DIELECTRIC_F0_SRGB * (1.0 - perceptualRoughness);
-    float metalLumaSrgb       = saturate(dot(baseSrgb, COMMON_LUMA_WEIGHT));
-    float specularity         = baseSpecSrgb * lerp(dielectricF0, metalLumaSrgb, metalness);
+    float specularity         = ComputePreviewSpecularity(baseSrgb, metalness, perceptualRoughness, 1.0);
 
     float3 litLinear = EvaluateDeferredLikeLighting(
         baseSrgb, worldNormal, i.WorldPos, viewDir, specularity, metalness, linearRoughness, true

@@ -151,11 +151,11 @@ float4 PS_ObjAlliedPreview(VSOutputObjAllied i) : COLOR
         OBJ_FACTION_MASK_THRESHOLD
     );
 
-    // MapObjSpecMapToGBuffer (Ref: DeferredObjectBuilding.fxh: K_SPEC=1.0, MIN_R=1/16, MAX_R=1.0)
-    float specSrgb        = saturate(max(spm.r * EnvMult, spm.g));
-    float specularity     = specSrgb * 0.5;
-    float metalness       = spm.g;
-    float linearRoughness = min((1.0 / 16.0) / max(specSrgb, 1.0 / 16.0), 1.0);
+    // MapObjSpecMapToGBuffer (Ref: DeferredObjectBuilding.fxh: roughness from spm.r only; EnvMult scales spm.g)
+    float perceptualRoughness = BackDerivePerceptualRoughness(spm.r);
+    float metalness           = saturate(spm.g * EnvMult);
+    float linearRoughness     = clamp(perceptualRoughness * perceptualRoughness, 1.0 / 16.0, 1.0);
+    float specularity         = ComputePreviewSpecularity(baseSrgb, metalness, perceptualRoughness, 1.0);
 
     float3 worldNormal = ComputePreviewWorldNormal(nrm, i.WorldN, i.WorldT, i.WorldB, OBJ_BUMP_SCALE);
     float3 viewDir     = SafeNormalize(GetPreviewEyePos() - i.WorldPos, float3(0.0, 0.0, 1.0));

@@ -17,7 +17,6 @@ ObjectsNoTexture.fx — 3ds Max 9 & 2023 Forward Preview for Textureless PBR Obj
 #define MAX_PREVIEW_NO_TANGENT
 #include "MaxPreviewCommon.fxh"
 
-static const float PBR_SPEC_PEAK_SRGB_SCALE = 0.35;        // Ref: ObjectsNoTexture.FX
 static const float PBR_MIN_LINEAR_ROUGHNESS = 1.0 / 256.0; // Ref: ObjectsNoTexture.FX
 
 // ============================================================================
@@ -36,9 +35,9 @@ float3 ColorEmissive
     string UIWidget = "Color";
 > = float3(0.0, 0.0, 0.0);
 
-float MinRoughness
+float Roughness
 <
-    string UIName   = "MinRoughness";
+    string UIName   = "Roughness";
     string UIWidget = "Slider";
     float  UIMin    = 0.0;
     float  UIMax    = 1.0;
@@ -54,19 +53,10 @@ float Metalness
     float  UIStep   = 0.01;
 > = 0.0;
 
-// Reserved tunable parameter: intentionally unused in math (matches ObjectsNoTexture.FX)
+// Face-on F0 specular peak style multiplier (matches ObjectsNoTexture.FX)
 float FresnelMult
 <
     string UIName   = "FresnelMult";
-    string UIWidget = "Slider";
-    float  UIMin    = 0.0;
-    float  UIMax    = 1.0;
-    float  UIStep   = 0.01;
-> = 1.0;
-
-float SpecularMult
-<
-    string UIName   = "SpecularMult";
     string UIWidget = "Slider";
     float  UIMin    = 0.0;
     float  UIMax    = 4.0;
@@ -153,8 +143,9 @@ float4 PS_ObjNoTexPreview(VSOutputObjNoTex i) : COLOR
         emissive = dot(ColorEmissive, COMMON_LUMA_WEIGHT) * PV_RecolorColor;
     }
 
-    float linearRoughness = max(MinRoughness * MinRoughness, PBR_MIN_LINEAR_ROUGHNESS);
-    float specularity     = (PBR_SPEC_PEAK_SRGB_SCALE / linearRoughness) * SpecularMult;
+    float perceptualRoughness = saturate(Roughness);
+    float linearRoughness     = max(perceptualRoughness * perceptualRoughness, PBR_MIN_LINEAR_ROUGHNESS);
+    float specularity         = ComputePreviewSpecularity(baseSrgb, Metalness, perceptualRoughness, FresnelMult);
     float3 viewDir        = SafeNormalize(-i.WorldPE, float3(0.0, 0.0, 1.0));
 
     float3 litLinear = EvaluateDeferredLikeLighting(

@@ -47,6 +47,7 @@ float3 ColorEmissive
     string UIWidget = "Color";
 > = float3(0.0, 0.0, 0.0);
 
+/* Shininess disabled: roughness is back-derived from ColorSpecular (Ref: DeferredBasicW3D.fxh).
 float Shininess
 <
     string UIName   = "Shininess";
@@ -54,6 +55,7 @@ float Shininess
     float  UIMin    = 0.0;
     float  UIMax    = 100.0;
 > = 1.0;
+*/
 
 // Retained to match DeferredBasicW3D.fxh declaration (unused in BasicW3D.FX math)
 float HDRMultiplier
@@ -176,10 +178,10 @@ float4 PS_BasicW3DPreview(VSOutputBasicW3D i, float2 vpos : VPOS) : COLOR
     float3 viewDir     = SafeNormalize(GetPreviewEyePos() - i.WorldPos, float3(0.0, 0.0, 1.0));
 
     // Deferred-like path (MapBasicW3DMaterialToGBuffer, Ref: DeferredBasicW3D.fxh)
-    float  specLuma        = saturate(dot(ColorSpecular, COMMON_LUMA_WEIGHT));
-    float  specularity     = lerp(specLuma, 1.0, specLuma) * 0.5;
-    float  shineNorm       = saturate(Shininess * (1.0 / 64.0));
-    float  linearRoughness = lerp(1.0, 0.2, lerp(shineNorm, 1.0, shineNorm));
+    float  specSrgb            = sqrt(saturate(dot(ColorSpecular, COMMON_LUMA_WEIGHT)));
+    float  perceptualRoughness = BackDerivePerceptualRoughness(specSrgb);
+    float  linearRoughness     = perceptualRoughness * perceptualRoughness;
+    float  specularity         = saturate(0.375 * specSrgb);
     float3 baseSrgbEff     = baseSrgb * sqrt(max(ColorDiffuse, 0.0));
     float3 baseLinear      = baseSrgb * baseSrgb;
     float3 deferredLit     = EvaluateDeferredLikeLighting(
