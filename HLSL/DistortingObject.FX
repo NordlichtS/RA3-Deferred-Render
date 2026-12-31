@@ -14,7 +14,8 @@ DistortingObject.FX — Screen-Space Refraction & Blur Distorter (SM 3.0)
   * Fixed EdgeFadeOut zero-range NaN/divide-by-zero (abs < 1/256 skip),
     restored 1-bone skinning opacity (boneOff.w) & VertexColor.w preservation,
     moved AlphaTestEnable clip into 4-entry PS array, and removed ShroudTexture.
-  * Encoded UNORM RG offset (offset * 0.5 + 0.5), B blur tag (0.25), A opacity.
+  * Encoded UNORM RG offset (offset * 0.5 + 0.5), B L1-scaled blur tag
+    (DISTORT_OBJECT_BLUR_TAG * saturate(|x| + |y|)), and A opacity.
 - Planned:
   * Migrate DistortionOffsetTexture and all Distorter shaders to signed SNORM.
 - Caveats:
@@ -242,7 +243,7 @@ float4 PS_DistortingObject(
     float3 R_v     = normalize(float3(V_v.z, 0.0, -V_v.x));
     float3 U_v     = cross(V_v, R_v);
     float2 offset  = float2(dot(N_v, R_v), dot(N_v, U_v));
-    float  blurTag = DISTORT_OBJECT_BLUR_TAG * saturate(dot(offset, offset)); // sin^2(theta) = 1 - (N_v.V_v)^2
+    float  blurTag = DISTORT_OBJECT_BLUR_TAG * saturate(abs(offset.x) + abs(offset.y));
 
     return float4(offset * 0.5 + 0.5, blurTag, alpha);
 }

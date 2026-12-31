@@ -130,7 +130,7 @@ float4 PS_PostFXDistortion(VSOutput In) : COLOR
 #if POSTFX_DISTORTION_ENABLE_X_BLUR || POSTFX_DISTORTION_ENABLE_CROSS_BLUR
     float blurMask = distSample.b;
 
-    if (blurMask > POSTFX_DISTORTION_BLUR_THRESHOLD)
+    if (blurMask > POSTFX_DISTORTION_BLUR_THRESHOLD && (abs(offset.x) + abs(offset.y)) > 0.0)
     {
         float2 texelScale = (blurMask * POSTFX_DISTORTION_BLUR_SCALE) / FrameBufferSize;
 

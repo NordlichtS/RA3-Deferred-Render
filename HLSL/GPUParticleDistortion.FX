@@ -13,8 +13,9 @@ GPUParticleDistortion.FX — GPU Particle Screen-Space Distortion (SM 3.0)
   * Replaced NDCPosition depth lookup with VPOS (vpos + 0.5) / FrameBufferSize
     against WW3D.DepthTexture, disabled via PS array when IsReflectionPass ||
     !ReallyRenderSoftParticles || !ShouldDrawParticleSoft.
-  * Removed Shroud and _M/_L techniques; outputs RG offset, B blur tag (0.5),
-    and A distortion opacity with ColorWriteEnable = 15.
+  * Removed Shroud and _M/_L techniques; outputs RG offset, B distortion-scaled
+    blur tag (DISTORT_PARTICLE_BLUR_TAG * saturate(|x| + |y|)), and A opacity
+    with ColorWriteEnable = 15.
 - Planned:
   * Migrate DistortionOffsetTexture and all Distorter shaders to signed SNORM.
 - Caveats:
@@ -426,7 +427,10 @@ float4 PS_GPUParticleDistortion(
         alpha             *= linearBlend;
     }
 
-    return float4(In.Color.xy * normal.xy * 0.5 + 0.5, DISTORT_PARTICLE_BLUR_TAG, alpha);
+    float2 offset  = In.Color.xy * normal.xy;
+    float  blurTag = DISTORT_PARTICLE_BLUR_TAG * saturate(abs(offset.x) + abs(offset.y));
+
+    return float4(offset * 0.5 + 0.5, blurTag, alpha);
 }
 
 // ============================================================================

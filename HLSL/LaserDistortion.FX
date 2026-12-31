@@ -9,8 +9,9 @@ LaserDistortion.FX — Laser Screen-Space Refraction Distorter (SM 3.0)
   * Upgraded from Default_M (SM 2.0) to vs_3_0 / ps_3_0 technique Default.
   * Fixed BUG-08 (ZWriteEnable = false) and BUG-02 (AlphaTestEnable = false).
   * Removed MaxAnisotropy = 8, ShroudTexture sampling, and Default_L technique.
-  * Outputs UNORM RG offset (normal.xy * 0.5 + 0.5), B blur tag (0.25), and
-    A distortion opacity with ColorWriteEnable = 15.
+  * Outputs UNORM RG offset (normal.xy * 0.5 + 0.5), B distortion-scaled blur
+    tag (DISTORT_LASER_BLUR_TAG * saturate(|x| + |y|)), and A distortion opacity
+    with ColorWriteEnable = 15.
 - Planned:
   * Migrate DistortionOffsetTexture and all Distorter shaders to signed SNORM.
 - Caveats:
@@ -114,10 +115,11 @@ float4 PS_LaserDistortion(VSOutputLaserDistort Input) : COLOR
     float3 bumpNormal2 = normal2.xyz * 2.0 - 1.0;
     float3 bumpNormal  = normalize(bumpNormal1 + bumpNormal2);
 
-    float3 normal = mul(bumpNormal, Input.TangentToViewSpace);
-    float  alpha  = normal1.w * normal2.w;
+    float3 normal  = mul(bumpNormal, Input.TangentToViewSpace);
+    float  alpha   = normal1.w * normal2.w;
+    float  blurTag = DISTORT_LASER_BLUR_TAG * saturate(abs(normal.x) + abs(normal.y));
 
-    return float4(normal.xy * 0.5 + 0.5, DISTORT_LASER_BLUR_TAG, alpha);
+    return float4(normal.xy * 0.5 + 0.5, blurTag, alpha);
 }
 
 // ============================================================================
