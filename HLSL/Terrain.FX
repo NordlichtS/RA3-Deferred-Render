@@ -43,9 +43,9 @@ static const float TERRAIN_RT0_SCALE_SRGB       = 0.5;              // 0.5x sRGB
 static const float TERRAIN_MAX_ROUGHNESS        = 1 ;      // Maximum linear roughness for matte terrain (specMask = 0)
 static const float TERRAIN_PLIGHT_HALF_FADE_THRESHOLD = 1.0 / 64.0; // Grazing fade guard on |L + V|^2 for N.H specular
 static const float TERRAIN_SHADOW_CASTER_Z_BIAS = 4.0;              // Test offset: lowers terrain shadow caster Z vs slope self-shadow noise
-static const float TERRAIN_MinRoughness_Dark   = 0.375;
-static const float TERRAIN_MinRoughness_Bright = 0.125;
-static const float TERRAIN_BumpScale           = 1.5;
+static const float TERRAIN_MinPerceptualRough_Dark   = 0.625;            // ~0.39 linear roughness when squared (no PS sqrt)
+static const float TERRAIN_MinPerceptualRough_Bright = 0.35;             // ~0.1225 linear roughness when squared (no PS sqrt)
+static const float TERRAIN_BumpScale                 = 1.5;
 
 
 
@@ -612,12 +612,13 @@ void SampleTerrainGBufferSurface(
         outWorldNormal = flatN;
     }
 
-    float macroLuma    = saturate(dot(macroColor, macroColor) * (1.0 / 3.0));
-    float minRoughness = lerp(TERRAIN_MinRoughness_Dark, TERRAIN_MinRoughness_Bright, macroLuma);
-    float clampedSpec  = saturate(specMask);
-    outSpecularity     = clampedSpec * 0.5;                         // Halve UNORM specMask so rt1.r = 0.5 decodes to peak = 1.0
-    outPseudoMetalness = 0.0;
-    outRoughness       = lerp(TERRAIN_MAX_ROUGHNESS, minRoughness, clampedSpec);
+    float macroLuma          = saturate(dot(macroColor, macroColor) * (1.0 / 3.0));
+    float minPerceptualRough = lerp(TERRAIN_MinPerceptualRough_Dark, TERRAIN_MinPerceptualRough_Bright, macroLuma);
+    float clampedSpec        = saturate(specMask);
+    float perceptualRough    = lerp(TERRAIN_MAX_ROUGHNESS, minPerceptualRough, clampedSpec);
+    outSpecularity           = saturate((1.0 / perceptualRough) * 0.5 * (1.0 - perceptualRough) * 0.25); // 0.25x [0, 16] dielectric peak
+    outPseudoMetalness       = 0.0;
+    outRoughness             = perceptualRough * perceptualRough;
 }
 
 GBufferMRTOut PS_GBuffer4MRT(
@@ -957,8 +958,8 @@ float4 PS_TerrainPointLightMRT(VSOutputTerrainPointLight In, float2 vpos : VPOS,
     // Decode G-Buffer albedo, normal, PBR channels and hoist loop-invariant lighting terms
     float3 baseColorLinear     = DecodeGBufferAlbedoLinear(rt0);
     float3 worldNormal         = DecodeGBufferNormal(rt2);
-    float  s                   = rt1.r * 2.0;                       // Rescale encoded specularity [0, 0.5+] -> [0, 1+]
-    float  specPeak            = s * s;                             // Decode Gamma 2.0 specular peak
+    float  s                   = rt1.r * 4.0;                       // Rescale 0.25x encoded face-on specularity [0, 1] -> [0, 4]
+    float  specPeak            = s * s;                             // Decode Gamma 2.0 linear face-on specular peak [0, 16]
     float  metalness           = rt1.g;                             // Decode pseudo-metalness
     float  linearRoughness     = (rt1.b * 255.0 + 1.0) / 256.0;     // Non-zero linear roughness in [1/256, 1.0]
     float3 diffuseAlbedo       = baseColorLinear * (1.0 - metalness); // Energy-conserving diffuse albedo
@@ -1075,6 +1076,68 @@ technique TerrainPointLightOverlay
         StencilWriteMask = 4;
     }
 }
+
+#ifdef ENABLE_TERRAIN_PIT_MASK_1B
+// ============================================================================
+// Backup Strategy 1B: Hardware Early-Z Pit Water-Avoidance Mask (Excluded by Default)
+// Compile with /D ENABLE_TERRAIN_PIT_MASK_1B to activate.
+// Usage in SCRAPE:
+//   setshaderoverride TerrainShader TerrainPitMask1B
+//   renderTerrain
+//   clearshaderoverride TerrainShader
+// Clear Stencil bit 2 afterwards via DeferredSunAmbientShader ClearStencilBit2.
+// ============================================================================
+
+static const float TERRAIN_PIT_MASK_1B_DEPTH_BIAS = 2.0 / 65536.0;
+
+float4 PS_TerrainPitMask1B() : COLOR
+{
+    return float4(0, 0, 0, 0);
+}
+
+technique TerrainPitMask1B
+{
+    pass P0
+    {
+        VertexShader     = compile vs_3_0 VS_TerrainPointLight();
+        PixelShader      = compile ps_3_0 PS_TerrainPitMask1B();
+        FillMode         = SOLID;
+        CullMode         = 2;
+        ZEnable          = true;
+        ZWriteEnable     = false;
+        ZFunc            = 2;                                  // D3DCMP_LESS: passes only where terrain + bias < D24S8 (cut pits)
+        DepthBias        = TERRAIN_PIT_MASK_1B_DEPTH_BIAS;
+        AlphaTestEnable  = false;
+        AlphaBlendEnable = false;
+        ColorWriteEnable = 0;
+        StencilEnable    = true;
+        StencilFunc      = Always;
+        StencilPass      = Replace;
+        StencilFail      = Keep;
+        StencilZFail     = Keep;
+        StencilRef       = 4;
+        StencilMask      = 4;
+        StencilWriteMask = 4;
+    }
+
+    // State-restore pass (ZFunc = NEVER -> 0 pixels pass; resets DepthBias, ColorWriteEnable, StencilEnable)
+    pass P1
+    {
+        VertexShader     = compile vs_3_0 VS_TerrainPointLight();
+        PixelShader      = compile ps_3_0 PS_TerrainPitMask1B();
+        FillMode         = SOLID;
+        CullMode         = 2;
+        ZEnable          = true;
+        ZWriteEnable     = false;
+        ZFunc            = 1;
+        DepthBias        = 0;
+        AlphaTestEnable  = false;
+        AlphaBlendEnable = false;
+        ColorWriteEnable = 15;
+        StencilEnable    = false;
+    }
+}
+#endif // ENABLE_TERRAIN_PIT_MASK_1B
 
 // Minimal 1-instruction black PS for TerrainTileRefl P0 backface depth prefill (triggers underwater Early-Z)
 float4 PS_TerrainReflBlack() : COLOR

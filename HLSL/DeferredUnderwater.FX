@@ -12,6 +12,7 @@ DeferredUnderwater.FX — Dual-Pass Linear DepthLUT Tint + Caustics (SM 3.0)
   * Removed [0.25, 0.75] center-box debug clip and GBUFFER_PREVIEW_CENTER_* constants.
   * Switched CausticsPS from ddx/ddy flat normal reconstruction to Deferred.GBuffer2
     Octahedron WorldNormal, eliminating 2x2 quad-edge aliasing along submerged silhouettes.
+  * Enabled Stencil bit 2 == 0 water-avoidance test (Strategy 0 pit cutting).
 - Planned:
   * Retire WW3D.DepthTexture dependency on updateDepthMap after LinearizeDepth takeover.
 - Caveats:
@@ -278,7 +279,14 @@ technique TintHalf
         SrcBlend         = DestColor;
         DestBlend        = Zero;
         ColorWriteEnable = 15;
-        StencilEnable    = false;
+        StencilEnable    = true;
+        StencilFunc      = Equal;
+        StencilPass      = Keep;
+        StencilFail      = Keep;
+        StencilZFail     = Keep;
+        StencilRef       = 0;
+        StencilMask      = 4;
+        StencilWriteMask = 0;
     }
 }
 
@@ -298,6 +306,13 @@ technique Caustics
         SrcBlend         = One;
         DestBlend        = One;
         ColorWriteEnable = 15;
-        StencilEnable    = false;
+        StencilEnable    = true;
+        StencilFunc      = Equal;
+        StencilPass      = Keep;
+        StencilFail      = Keep;
+        StencilZFail     = Keep;
+        StencilRef       = 0;
+        StencilMask      = 4;
+        StencilWriteMask = 0;
     }
 }

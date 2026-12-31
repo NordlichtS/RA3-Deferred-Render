@@ -24,6 +24,7 @@ Ocean.FX — Zero-Refraction Additive Water (vs_3_0 / ps_3_0)
     density) vs Z (dynamic EyePosition.z - baseWaterZ altitude + mesh density +
     near-plane fade) attenuation, removed pre-displacement isOutOfRange -1024 sink
     in favor of flattened hardware clipping, and used NaN-safe viewDir normalize.
+  * Enabled Stencil bit 2 == 0 water-avoidance test (inherited by OceanNoVertexTexture.FX).
 - Planned:
   * Pending in-game verification: near-camera ocean displacement & shore alignment.
   * Long-term: evaluate reusing idle 16-bit Alpha channel of WaterReflectionTexture.
@@ -430,6 +431,13 @@ technique Default
         SrcBlend         = 2;
         DestBlend        = 2;
         ColorWriteEnable = 15;
-        StencilEnable    = false;
+        StencilEnable    = true;
+        StencilFunc      = Equal;
+        StencilPass      = Keep;
+        StencilFail      = Keep;
+        StencilZFail     = Keep;
+        StencilRef       = 0;
+        StencilMask      = 4;
+        StencilWriteMask = 0;
     }
 }
