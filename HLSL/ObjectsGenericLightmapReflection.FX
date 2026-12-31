@@ -119,7 +119,7 @@ float3 ComputeObjCustomEmissiveGBuf(
     if (IsReflectionVisible && (reflMask > 0.0))
     {
         float  f0          = rt1.g;                                                        // Pseudo-metalness drives F0
-        float  f90         = saturate(rt1.r * 2.0);                                        // Specularity (0.5x encoded) drives F90
+        float  f90         = saturate(rt1.r * 4.0);                                        // Specularity (0.25x encoded) drives F90
         float  omc         = 1.0 - saturate(dot(viewDir, worldNormal));
         float  reflF       = lerp(f0, f90, pow(omc, 3));                                   // Cubic Schlick Fresnel (F0 -> F90)
         float3 vtxLinear   = vertexColor.rgb * vertexColor.rgb;                            // Gamma 2.0 vertex mask

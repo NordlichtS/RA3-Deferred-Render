@@ -4,10 +4,10 @@ DeferredBasicW3D.fxh — Single-Texture 0/1/2-Bone BasicW3D & Infantry Family
 
 - Purpose:
   Unified BasicW3D deferred shader (single Texture_0, no tangent frame, 0/1/2-bone
-  soft skinning, ColorSpecular/Shininess in G-Buffer, 8-entry DepthWrite x BlendMode
-  routing table, VS cloud sampling with dual-float4 forward packing for exact PS sun
-  terminator, opt-in UseRecolorColors, constant faction recolor for Infantry,
-  zero PointLight loops, zero Shroud sampling).
+  soft skinning, ColorSpecular-derived dielectric roughness/specularity in G-Buffer,
+  8-entry DepthWrite x BlendMode routing table, VS cloud sampling with dual-float4
+  forward packing for exact PS sun terminator, opt-in UseRecolorColors, constant
+  faction recolor for Infantry, zero PointLight loops, zero Shroud sampling).
 - Completed:
   * Added ColorAmbient and UseRecolorColors (default false; Infantry.FX stays constant recolor).
   * Restored linear material colors (only Texture_0.rgb is Gamma 2.0 squared).
@@ -39,16 +39,15 @@ DeferredBasicW3D.fxh — Single-Texture 0/1/2-Bone BasicW3D & Infantry Family
 #define BASICW3D_MAT_ID COMMON_MATID_BASIC_NEUTRAL
 #endif
 
-static const float BASICW3D_SHININESS_MAX = 64.0; // Reference Blinn-Phong shininess ceiling
-static const float BASICW3D_ROUGHNESS_MIN = 0.2;  // Linear roughness at Shininess >= 64 (~sqrt(3/64))
+static const float BASICW3D_SPEC_STYLE = 1.0; // Style scale for non-metal BasicW3D RT1.r encoding
 
-// Maps global BasicW3D ColorSpecular & Shininess to G-Buffer RT1 (specularity, linearRoughness)
-float2 MapBasicW3DMaterialToGBuffer(float3 colorSpecular, float shininess)
+// Maps global BasicW3D ColorSpecular (100% dielectric) to G-Buffer RT1 (specularity, linearRoughness)
+float2 MapBasicW3DMaterialToGBuffer(float3 colorSpecular)
 {
-    float specLuma        = saturate(dot(colorSpecular, COMMON_LUMA_WEIGHT));
-    float specularity     = lerp(specLuma, 1.0, specLuma) * 0.5;
-    float shineNorm       = saturate(shininess * (1.0 / BASICW3D_SHININESS_MAX));
-    float linearRoughness = lerp(1.0, BASICW3D_ROUGHNESS_MIN, lerp(shineNorm, 1.0, shineNorm));
+    float specSrgb            = sqrt(saturate(dot(colorSpecular, COMMON_LUMA_WEIGHT)));
+    float perceptualRoughness = BackDerivePerceptualRoughness(specSrgb);
+    float linearRoughness     = perceptualRoughness * perceptualRoughness;
+    float specularity         = saturate(0.375 * specSrgb * BASICW3D_SPEC_STYLE);
     return float2(specularity, linearRoughness);
 }
 
@@ -72,10 +71,12 @@ float3 ColorEmissive
 <   string UIName = "ColorEmissive";
     string UIWidget = "Color"; > = float3(0.0, 0.0, 0.0);
 
+/* Shininess disabled: legacy assets author inconsistent exponents; roughness is back-derived from ColorSpecular.
 float  Shininess
 <   string UIName = "Shininess";
     string UIWidget = "Slider";
     float  UIMax = 100.0; > = 1.0;
+*/
 
 //#if defined(BASICW3D_SUPPORT_HDR)
 float  HDRMultiplier
@@ -310,7 +311,7 @@ VSOutputBasicGBuffer VS_BasicGBuffer(VSInputBasic i, uniform int BonePerVertex)
     TransformBasicVertex(i, BonePerVertex, true, worldPos, worldN, boneAlpha);
 
     float4 clipPos   = mul(float4(worldPos, 1.0), ViewProjection);   // Bit-exact depth matching LightPass
-    float2 specRough = MapBasicW3DMaterialToGBuffer(ColorSpecular, Shininess);
+    float2 specRough = MapBasicW3DMaterialToGBuffer(ColorSpecular);
     Out.Position     = clipPos;
     Out.TexCoord0    = i.texcoord0.xy;
     Out.WorldN       = worldN;

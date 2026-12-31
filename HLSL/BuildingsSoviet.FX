@@ -9,4 +9,5 @@ BuildingsSoviet.FX 鈥?Soviet Buildings (Damage Cutout + Hardware-Stencil LightP
 ============================================================================ */
 
 #define SUPPORT_DAMAGE_TEXTURE
+#define OBJ_ENABLE_SPECMAP_EMISSIVE
 #include "DeferredObjectBuilding.fxh"

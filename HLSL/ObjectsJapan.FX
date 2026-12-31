@@ -8,4 +8,5 @@ ObjectsJapan.FX 鈥?Empire Faction Objects (GBuffer + Hardware-Stencil LightPass
 - Caveats: High-quality Default only (pure OpacityOverride); LightPass writes Stencil bit 2 (0x04).
 ============================================================================ */
 
+#define OBJ_ENABLE_SPECMAP_EMISSIVE
 #include "DeferredObjectBuilding.fxh"

@@ -9,12 +9,12 @@ ObjectsNoTexture.FX — Textureless Community PBR Objects (0/1/2-Bone)
   Always outputs COMMON_MATID_COMMUNITY_PBR (MatID == 3) and supports 0/1/2-bone
   skinning (including 2-bone soft skinning).
 - Completed:
-  * Pure roughness-derived specPeak (0.35 / linearRoughness * SpecularMult) with
-    no dielectric F0 lerp and no rough-dielectric attenuation.
-  * FresnelMult retained as tunable UI parameter (unused in math for now).
-  * ColorEmissive passed directly without Gamma linearization.
-  * UseRecolorColors desaturates both colors via COMMON_LUMA_WEIGHT and multiplies
-    by bare GetFactionColorSafe() (zero OBJ_FACTION_COLOR_BOOST).
+  * Unified RT1.r face-on specular peak ([0, 16] linear via ComputeGBufferSpecularity).
+  * Renamed MinRoughness -> Roughness; replaced SpecularMult with FresnelMult [0..4]
+    scaling the face-on F0 specular peak.
+  * ColorEmissive passed directly as linear HDR (W3X/XML compatibility).
+  * UseRecolorColors preserved for XML material overrides; desaturates both colors
+    via COMMON_LUMA_WEIGHT and multiplies by bare GetFactionColorSafe().
   * FacetNormal (ddx/ddy flat normal) vs smooth vertex normal; geometric facing
     flip when !CullingEnable && !FacetNormal.
   * DeferredLightPass == false selects VS_ObjNoTex_SkipLightPass (zero rasterization).
@@ -23,7 +23,7 @@ ObjectsNoTexture.FX — Textureless Community PBR Objects (0/1/2-Bone)
   * ExpressionEvaluator = "Objects" attached to Default pass p0 only.
   * DepthWriteEnable registered with UIWidget = "None", default true.
 - Planned:
-  * Wire FresnelMult into precomputed direct-sun Fresnel F0 once finalized.
+  * Tune FresnelMult and Roughness defaults after live in-game verification.
 - Caveats:
   * Never declare ShroudTexture; never add _M/_L techniques.
   * RecolorColor / OpacityOverride / TintColor are read only in VS/PS bodies
@@ -54,8 +54,6 @@ int _SasGlobal : SasGlobal
 // Compile-Time Constants (no constant register slots consumed)
 // ============================================================================
 
-// Matches ObjectsPBR.FX parabolic lobe hemisphere integral (0.5 * sqrt(0.5) rounded)
-static const float PBR_SPEC_PEAK_SRGB_SCALE = 0.35;
 static const float PBR_MIN_LINEAR_ROUGHNESS = 1.0 / 256.0; // Matches RT1.b decode floor, avoids 0 * INF NaN
 
 // ============================================================================
@@ -74,9 +72,9 @@ float3 ColorEmissive
     string UIWidget = "Color";
 > = float3(0.0, 0.0, 0.0);
 
-float MinRoughness
+float Roughness
 <
-    string UIName = "MinRoughness";
+    string UIName = "Roughness";
     string UIWidget = "Slider";
     float  UIMin = 0.0;
     float  UIMax = 1.0;
@@ -92,19 +90,10 @@ float Metalness
     float  UIStep = 0.01;
 > = 0.0;
 
-// Reserved tunable parameter: intentionally NOT used in shader math yet
+// Face-on F0 specular peak style multiplier passed to ComputeGBufferSpecularity
 float FresnelMult
 <
     string UIName = "FresnelMult";
-    string UIWidget = "Slider";
-    float  UIMin = 0.0;
-    float  UIMax = 1.0;
-    float  UIStep = 0.01;
-> = 1.0;
-
-float SpecularMult
-<
-    string UIName = "SpecularMult";
     string UIWidget = "Slider";
     float  UIMin = 0.0;
     float  UIMax = 4.0;
@@ -349,9 +338,10 @@ GBufferMRTOut PS_ObjNoTex_GBuffer(
         }
     }
 
-    // Pure roughness-derived sRGB specular peak * SpecularMult (no dielectric lerp, no rough attenuation)
-    float linearRoughness = max(MinRoughness * MinRoughness, PBR_MIN_LINEAR_ROUGHNESS);
-    float specularity     = (PBR_SPEC_PEAK_SRGB_SCALE / linearRoughness) * SpecularMult;
+    // Unified face-on specular peak encoded with FresnelMult style multiplier
+    float perceptualRoughness = saturate(Roughness);
+    float linearRoughness     = max(perceptualRoughness * perceptualRoughness, PBR_MIN_LINEAR_ROUGHNESS);
+    float specularity         = ComputeGBufferSpecularity(baseSrgb, Metalness, perceptualRoughness, FresnelMult);
 
     GBufferMRTOut mrt = EncodeGBufferStandard(
         baseSrgb,

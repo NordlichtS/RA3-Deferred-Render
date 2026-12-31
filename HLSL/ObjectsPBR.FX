@@ -9,13 +9,14 @@ ObjectsPBR.FX — Community Standard PBR Objects (0/1/2-Bone, GBuffer + LightPas
   Uses COMMON_MATID_COMMUNITY_PBR (MatID == 3) with 0/1-bone tangent frame and
   2-bone soft skinning (no tangent frame).
 - Completed:
-  * Reverse-derived RT1.r specPeak from parabolic lobe hemisphere integral (0.35355339 / alpha)
-    without precomputed sun Fresnel, keeping rough-dielectric peak attenuation to 0 (pure Lambert).
+  * Unified RT1.r face-on specular peak ([0, 16] linear via ComputeGBufferSpecularity in
+    DeferredUtil.fxh) with dielectric F0 = 0.5 sRGB fading to 0 at max roughness and
+    metal F0 = baseSrgb luma; zero sun Fresnel precomputed in G-Buffer.
   * 4x4 ordered Bayer dither translucency in G-Buffer pass when AlphaTestEnable is true.
   * Unified RT0/RT1.g/LightPass decoding with DeferredUtil.fxh & DeferredSunAmbient.FX.
   * Optional linear emissive in LightPass and WaterReflection Default fallback.
 - Planned:
-  * Tune MinRoughness and PBR_SPEC_PEAK_SRGB_SCALE after live in-game verification.
+  * Tune MinRoughness after live in-game verification.
 - Caveats:
   * Never declare ShroudTexture; never add Anisotropic samplers or _M/_L techniques.
   * Slot [2] (2-bone soft skinning) intentionally omits TANGENT0/BINORMAL0 references.
@@ -39,16 +40,6 @@ int _SasGlobal : SasGlobal
     int    MaxSupportedInstancingMode = 1;
     int    MaxLocalLights = 8;
 > = 0;
-
-// ============================================================================
-// Compile-Time Constants (no constant register slots consumed)
-// ============================================================================
-
-// 0.5 * sqrt(0.5): matches pow(lobe, 3) parabolic hemisphere integral (2 / r^2),
-// sRGB-encoded into 2x UNORM RT1.r so decoding yields ideal linear peak.
-static const float  PBR_SPEC_PEAK_SRGB_SCALE = 0.35;
-static const float  PBR_DIELECTRIC_F0_SRGB   = 0.5;                    // smooth dielectric sRGB F0
-static const float3 PBR_RGB_AVG_WEIGHT       = float3(5, 6, 5) / 16.0; //
 
 // ============================================================================
 // Material Globals & Samplers (Zero Anisotropy, MipMapLodBias = -1.0)
@@ -355,14 +346,7 @@ GBufferMRTOut PS_ObjPBR_GBuffer(VSOutputObjPBRGBuffer i, float2 vpos : VPOS, uni
     float perceptualRoughness = lerp(1.0, MinRoughness, spm.r);
     float linearRoughness     = perceptualRoughness * perceptualRoughness;
     float metalness           = spm.g;
-
-    // Reverse-derived ideal sRGB specular peak (no precomputed sun Fresnel; rough dielectric fades to pure Lambert)
-    float baseSpecSrgb   = PBR_SPEC_PEAK_SRGB_SCALE / linearRoughness;
-    float smoothness     = 1.0 - perceptualRoughness;                      // 0 at max roughness -> pure Lambert for rough dielectric
-    float dielectricF0   = PBR_DIELECTRIC_F0_SRGB * smoothness;            // Dielectric sRGB F0 attenuated to 0 at max roughness
-    float metalLumaSrgb  = saturate(dot(baseSrgb, PBR_RGB_AVG_WEIGHT));    // Equal-weight sRGB luma F0 in [0, 1]
-    float specFactor     = lerp(dielectricF0, metalLumaSrgb, metalness);
-    float specularity    = baseSpecSrgb * specFactor;
+    float specularity         = ComputeGBufferSpecularity(baseSrgb, metalness, perceptualRoughness, 1.0);
 
     return EncodeGBufferStandard(
         baseSrgb, i.TintSrgb, worldNormal, specularity, metalness, linearRoughness, EncodeGBufferMatID(COMMON_MATID_COMMUNITY_PBR), ndcDepth

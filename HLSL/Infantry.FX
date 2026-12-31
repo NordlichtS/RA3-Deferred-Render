@@ -4,8 +4,9 @@ Infantry.FX — 0/1/2-Bone Infantry & Faction-Colored BasicW3D Effects
 
 - Purpose:
   Deferred 0/1/2-bone infantry shader (full BasicW3D material params, BlendMode
-  routing, ColorSpecular/Shininess in G-Buffer, faction recolor via Texture_0.a,
-  and faction-tinted ColorEmissive/additive LightPass).
+  routing, ColorSpecular-derived dielectric roughness/specularity in G-Buffer,
+  faction recolor via Texture_0.a, and faction-tinted ColorEmissive/additive LightPass;
+  Shininess disabled).
 - Completed:
   * Migrated to DeferredBasicW3D.fxh with BASICW3D_SUPPORT_RECOLOR & MatID = 6.
 - Planned:

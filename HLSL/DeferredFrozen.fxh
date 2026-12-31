@@ -56,8 +56,8 @@ static const float  FROZEN_FRACTAL_UV_SCALE      = 1.0 / 64.0; // Objects Buildi
 static const float  FROZEN_FRACTAL_BUMP_SCALE    = 0.75;   // Max XY perturbation strength on normalized facet normal at grazing rim
 static const float  FROZEN_FACTION_ICE_ATTEN     = 0.5;    // Dampens ice overlay on faction-colored regions in forward fallback
 static const float  FROZEN_BASE_DARKEN           = 0.75;   // Slightly darkens inner layer RT0 while preserving hue
-static const float3 FROZEN_SHELL_PBR             = float3(0.6, 0.2, 0.1); // Ice shell RT1 (spec, metal, linearRoughness)
-static const float3 FROZEN_BASE_PBR              = float3(0.4, 0.0, 0.2);  // Inner layer RT1 (non-metallic, glossy wet armor)
+static const float3 FROZEN_SHELL_PBR             = float3(0.45, 0.2, 0.1); // Ice shell RT1 (spec 0.25x scale, metal, linearRoughness)
+static const float3 FROZEN_BASE_PBR              = float3(0.25, 0.0, 0.2); // Inner layer RT1 (non-metallic, glossy wet armor)
 static const float3 FROZEN_SHELL_COLOR_LINEAR    = float3(0.2, 0.4, 0.6); // Opaque ice shell linear albedo (LERP target, never additive)
 static const float3 FROZEN_FWD_ICE_TINT          = float3(0.4, 0.6, 0.8); // Minimal forward WaterReflection ice tint (Gamma 2.0 sRGB)
 static const float4 FROZEN_DITHER_THRESH         = float4(0.8, 0.6, 0.5, 0.7); // 2x2 Bayer thresholds: (0,0)=.x, (1,0)=.y, (0,1)=.z, (1,1)=.w

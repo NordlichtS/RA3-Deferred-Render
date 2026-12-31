@@ -9,4 +9,5 @@ BuildingsJapan.FX 鈥?Empire Buildings (Damage Cutout + Hardware-Stencil LightPa
 ============================================================================ */
 
 #define SUPPORT_DAMAGE_TEXTURE
+#define OBJ_ENABLE_SPECMAP_EMISSIVE
 #include "DeferredObjectBuilding.fxh"

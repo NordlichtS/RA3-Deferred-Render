@@ -27,18 +27,17 @@ DeferredTree.fxh — Foliage Family (Tree.FX + TreeSway.FX; Always G-Buffer, Zer
 // Family Constants & Material Parameters
 // ============================================================================
 
-static const float TREE_BASIC_SHININESS_MAX = 64.0;                 // Reference Blinn-Phong shininess ceiling
-static const float TREE_BASIC_ROUGHNESS_MIN = 0.2;                  // Linear roughness at Shininess >= 64 (~sqrt(3/64))
-static const float TREE_SWAY_SPECULARITY    = 0.125;                // TreeSway foliage default RT1.r specularity
-static const float TREE_SWAY_ROUGHNESS      = 0.75;                 // TreeSway foliage default RT1.b perceptual roughness
+static const float TREE_BASIC_SPEC_STYLE = 1.0;                     // Style scale for non-metal Tree RT1.r encoding
+static const float TREE_SWAY_SPECULARITY = 0.0625;                  // TreeSway foliage default RT1.r specularity (0.0625 under 4x decode)
+static const float TREE_SWAY_ROUGHNESS   = 0.75;                    // TreeSway foliage default RT1.b perceptual roughness
 
-// Maps global Tree.FX ColorSpecular & Shininess to G-Buffer RT1 (specularity, linearRoughness)
-float2 MapTreeBasicMaterialToGBuffer(float3 colorSpecular, float shininess)
+// Maps global Tree.FX ColorSpecular (100% dielectric) to G-Buffer RT1 (specularity, linearRoughness)
+float2 MapTreeBasicMaterialToGBuffer(float3 colorSpecular)
 {
-    float specLuma        = saturate(dot(colorSpecular, COMMON_LUMA_WEIGHT));
-    float specularity     = lerp(specLuma, 1.0, specLuma) * 0.5;
-    float shineNorm       = saturate(shininess * (1.0 / TREE_BASIC_SHININESS_MAX));
-    float linearRoughness = lerp(1.0, TREE_BASIC_ROUGHNESS_MIN, lerp(shineNorm, 1.0, shineNorm));
+    float specSrgb            = sqrt(saturate(dot(colorSpecular, COMMON_LUMA_WEIGHT)));
+    float perceptualRoughness = BackDerivePerceptualRoughness(specSrgb);
+    float linearRoughness     = perceptualRoughness * perceptualRoughness;
+    float specularity         = saturate(0.375 * specSrgb * TREE_BASIC_SPEC_STYLE);
     return float2(specularity, linearRoughness);
 }
 
@@ -66,7 +65,7 @@ sampler2D DiffuseTextureSampler < string Texture = "DiffuseTexture"; > = sampler
 
 float3 ColorDiffuse  < string UIName = "ColorDiffuse";  string UIWidget = "Color"; > = float3(1, 1, 1);
 float3 ColorSpecular < string UIName = "ColorSpecular"; string UIWidget = "Color"; > = float3(0, 0, 0);
-float  Shininess     < string UIName = "Shininess"; string UIWidget = "Slider"; float UIMax = 100.0; > = 1.0;
+// float  Shininess     < string UIName = "Shininess"; string UIWidget = "Slider"; float UIMax = 100.0; > = 1.0; // Disabled: roughness derived from ColorSpecular
 
 texture Texture_0 < string UIName = "Texture_0"; >;
 sampler2D Texture_0Sampler < string Texture = "Texture_0"; > = sampler_state
@@ -216,7 +215,7 @@ VSOutputTreeGBuffer VS_TreeGBuffer(VSInputTree i, uniform int BonePerVertex)
     Out.OpacitySpecR = float3(OpacityOverride, TREE_SWAY_SPECULARITY, TREE_SWAY_ROUGHNESS * TREE_SWAY_ROUGHNESS);
     Out.TintSrgb     = sqrt(max(TintColor, 0.0)) * 0.5;              // VertexColor.w is sway weight; TintSrgb stays clean
 #else
-    float2 specRough = MapTreeBasicMaterialToGBuffer(ColorSpecular, Shininess);
+    float2 specRough = MapTreeBasicMaterialToGBuffer(ColorSpecular);
     Out.OpacitySpecR = float3(i.color0.a * boneAlpha * OpacityOverride, specRough.x, specRough.y);
     Out.TintSrgb     = sqrt(max(ColorDiffuse * i.color0.rgb * TintColor, 0.0)) * 0.5;
 #endif

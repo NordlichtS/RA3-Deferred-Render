@@ -27,6 +27,8 @@ DeferredObjectBuilding.fxh — Multi-Texture Tangent-Frame Objects & Buildings F
 #if !defined(OBJ_DISABLE_POINTLIGHT_LOOP)
     #define OBJ_ENABLE_POINTLIGHT_LOOP
     #define DEFERRED_NEED_GBUFFER_READ
+#elif defined(OBJ_ENABLE_SPECMAP_EMISSIVE) && !defined(OBJ_NO_SPECMAP)
+    #define DEFERRED_NEED_GBUFFER_READ
 #endif
 
 #include "DeferredUtil.fxh"
@@ -48,13 +50,15 @@ DeferredObjectBuilding.fxh — Multi-Texture Tangent-Frame Objects & Buildings F
 #endif
 
 static const float OBJ_DEFAULT_K_SPECULAR        = 1.0;         // Default SpecMap specular scale
-static const float OBJ_DEFAULT_MIN_ROUGHNESS     = 1.0 / 16.0;  // Default linear roughness floor (also inverse numerator)
-static const float OBJ_DEFAULT_MAX_ROUGHNESS     = 1.0;         // Default linear roughness ceiling at specSrgb <= minRoughness
-static const float OBJ_FALLBACK_SPECULARITY      = 0.25;        // Fallback RT1.r when OBJ_NO_SPECMAP is defined
+static const float OBJ_DEFAULT_MIN_ROUGHNESS     = 1.0 / 16.0;  // Default linear roughness floor (0.25^2)
+static const float OBJ_DEFAULT_MAX_ROUGHNESS     = 1.0;         // Default linear roughness ceiling at spm.r == 0
+static const float OBJ_FALLBACK_SPECULARITY      = 0.125;       // Fallback RT1.r when OBJ_NO_SPECMAP is defined (matches p=0.5 under 0.25x scale)
 static const float OBJ_FALLBACK_LINEAR_ROUGHNESS = 0.25;        // Fallback linear roughness when OBJ_NO_SPECMAP is defined
+static const float OBJ_SPECMAP_EMISSIVE_GAIN     = 4.0;         // Linear HDR emissive gain for inverted SpecMap.a ((1.0 - spm.a) * gain)
 
-// Maps Objects/Buildings SpecMap (R=spec, G=metalness) to G-Buffer RT1 channels (linear roughness back-derived from peak)
+// Maps Objects/Buildings SpecMap (R=smoothness/roughness, G*EnvMult=metalness) to G-Buffer RT1 channels
 void MapObjSpecMapToGBuffer(
+    float3    baseSrgb,
     float4    spm,
     float     envMult,
     float     kSpecular,
@@ -65,13 +69,13 @@ void MapObjSpecMapToGBuffer(
     out float outLinearRoughness
 )
 {
-    float specSrgb     = saturate(max(spm.r * envMult, spm.g) * kSpecular);
-    outSpecularity     = specSrgb * 0.5;
-    outPseudoMetalness = spm.g;
-    outLinearRoughness = min(minRoughness / max(specSrgb, minRoughness), maxRoughness);
-}   // Full [minRoughness, maxRoughness] range; reaches maxRoughness when specSrgb <= minRoughness
+    float perceptualRoughness = BackDerivePerceptualRoughness(spm.r);
+    outPseudoMetalness        = saturate(spm.g * envMult);
+    outLinearRoughness        = clamp(perceptualRoughness * perceptualRoughness, minRoughness, maxRoughness);
+    outSpecularity            = ComputeGBufferSpecularity(baseSrgb, outPseudoMetalness, perceptualRoughness, kSpecular);
+}   // Roughness derived strictly from spm.r (ignores spm.g); EnvMult scales spm.g metalness only
 
-#if defined(OBJ_ENABLE_POINTLIGHT_LOOP) || defined(OBJ_CUSTOM_EMISSIVE_HOOK) || defined(OBJ_CUSTOM_EMISSIVE_GBUF_HOOK) || (defined(SUPPORT_DAMAGE_TEXTURE) && !defined(SUPPORT_DAMAGE_FILL))
+#if defined(OBJ_ENABLE_POINTLIGHT_LOOP) || defined(OBJ_CUSTOM_EMISSIVE_HOOK) || defined(OBJ_CUSTOM_EMISSIVE_GBUF_HOOK) || (defined(SUPPORT_DAMAGE_TEXTURE) && !defined(SUPPORT_DAMAGE_FILL)) || (defined(OBJ_ENABLE_SPECMAP_EMISSIVE) && !defined(OBJ_NO_SPECMAP))
     #define OBJ_HAS_LIGHTPASS
 #endif
 
@@ -327,9 +331,11 @@ float4 PS_ObjDefault(VSOutputObjForward i) : COLOR
     float4 dif            = tex2D(DiffuseTextureSampler, i.MainTexUV.xy);
     float3 outColor       = dif.rgb;
     float3 emissiveLinear = float3(0, 0, 0);
-#if !defined(OBJ_NO_SPECMAP) && !defined(FORBID_FACTION_COLOR)
+#if !defined(OBJ_NO_SPECMAP) && (!defined(FORBID_FACTION_COLOR) || defined(OBJ_ENABLE_SPECMAP_EMISSIVE))
     float4 spm      = tex2D(SpecMapSampler, i.MainTexUV.xy);
+    #if !defined(FORBID_FACTION_COLOR)
     outColor       *= lerp(1, GetFactionColorSafe() * OBJ_FACTION_COLOR_BOOST, spm.b);
+    #endif
 #endif
 #if defined(SUPPORT_DAMAGE_FILL)
     float4 dmg      = tex2D(DamagedTextureSampler, i.MainTexUV.zw);
@@ -352,6 +358,9 @@ float4 PS_ObjDefault(VSOutputObjForward i) : COLOR
 #if defined(SUPPORT_TERRAIN_MACRO)
     float3 worldP   = i.WorldPE + EyePosition;
     outColor       *= tex2D(MacroSamplerSampler, worldP.xy / (MapCellSize * 64.0)).rgb;
+#endif
+#if defined(OBJ_ENABLE_SPECMAP_EMISSIVE) && !defined(OBJ_NO_SPECMAP)
+    emissiveLinear += (outColor * outColor) * ((1.0 - spm.a) * OBJ_SPECMAP_EMISSIVE_GAIN);
 #endif
 #ifdef OBJ_CUSTOM_DEFAULT_HOOK
     float facetFresnel = GetFacetFresnelCheap(i.WorldPE);
@@ -435,7 +444,7 @@ GBufferMRTOut PS_ObjGBuffer(
 #endif
 
 #if !defined(OBJ_NO_SPECMAP)
-    MapObjSpecMapToGBuffer(spm, EnvMult, kSpecular, minRoughness, maxRoughness, specularity, pseudoMetalness, roughness);
+    MapObjSpecMapToGBuffer(baseSrgb, spm, EnvMult, kSpecular, minRoughness, maxRoughness, specularity, pseudoMetalness, roughness);
     #if defined(SUPPORT_DAMAGE_TEXTURE)
     specularity    *= (dmg.r * dmg.g * dmg.b);
     #endif
@@ -488,7 +497,7 @@ float4 PS_ObjShadowOpaque(VSOutputObjShadow i) : COLOR
 // Evaluates hardware-stencil LightPass (optional emissive + conditional PointLight[8], zero clip())
 float4 PS_ObjLightPass(VSOutputObjLightPass i, float2 vpos : VPOS) : COLOR
 {
-    #if defined(OBJ_ENABLE_POINTLIGHT_LOOP)
+    #if defined(OBJ_ENABLE_POINTLIGHT_LOOP) || (defined(OBJ_ENABLE_SPECMAP_EMISSIVE) && !defined(OBJ_NO_SPECMAP))
     float2 uv = (vpos + 0.5) / FrameBufferSize;
     #endif
 
@@ -537,6 +546,22 @@ float4 PS_ObjLightPass(VSOutputObjLightPass i, float2 vpos : VPOS) : COLOR
     return float4(clamp(emissive, 0.0, OBJ_PLIGHT_HDR_MAX), 1.0);
         #endif
     */
+    #elif defined(OBJ_ENABLE_SPECMAP_EMISSIVE) && !defined(OBJ_NO_SPECMAP)
+    float4 rt0             = tex2Dlod(GBuffer0Sampler, float4(uv, 0.0, 0.0));
+    float3 baseColorLinear = DecodeGBufferAlbedoLinear(rt0);
+    float  emissiveMask    = 1.0 - tex2D(SpecMapSampler, i.MainTexUV.xy).a;
+    float3 outLight        = baseColorLinear * (emissiveMask * OBJ_SPECMAP_EMISSIVE_GAIN);
+        #if defined(OBJ_ENABLE_POINTLIGHT_LOOP)
+    if (NumPointLights > 0)
+    {
+        float4 rt1         = tex2Dlod(GBuffer1Sampler, float4(uv, 0.0, 0.0));
+        float4 rt2         = tex2Dlod(GBuffer2Sampler, float4(uv, 0.0, 0.0));
+        float3 worldNormal = DecodeOctahedronNormal(rt2.rg * 2.0 - 1.0);
+        float3 viewDir     = normalize(-i.WorldPE);
+        outLight          += EvaluateDeferredPointLightsFromGBuffer(rt0, rt1, worldNormal, i.WorldPE, viewDir);
+    }
+        #endif
+    return float4(clamp(outLight, 0.0, OBJ_PLIGHT_HDR_MAX), 1.0);
     #else
     if (NumPointLights <= 0)
     {

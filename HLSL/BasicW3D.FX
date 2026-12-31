@@ -3,8 +3,9 @@ BasicW3D.FX — Simple Material (0/1/2-Bone, GBuffer + Emissive LightPass + Skip
 [ALLOW_INCLUDE: NO - Standalone FX]
 
 - Purpose:
-  Deferred BasicW3D material (single Texture_0, 0/1/2-bone skinning, ColorSpecular
-  & Shininess in G-Buffer, BlendMode/Emissive preshader routing, 0 PointLight loops).
+  Deferred BasicW3D material (single Texture_0, 0/1/2-bone skinning, ColorSpecular-derived
+  dielectric roughness/specularity in G-Buffer, BlendMode/Emissive preshader routing,
+  0 PointLight loops; Shininess disabled).
 - Completed:
   * Migrated to DeferredBasicW3D.fxh (removed ShroudTexture and duplicated helpers).
 - Planned:
